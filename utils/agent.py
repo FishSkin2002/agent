@@ -1,8 +1,9 @@
 import json
 from collections.abc import Iterator
 
-from .deepseek import DeepSeekError, JsonObject, stream_completion
-from .tools.arxiv import ARXIV_TOOL, SEARCH_ARXIV, ArxivSearchError, search_arxiv
+from .config import ModelConfig, RetrievalOptions
+from .llm import JsonObject, ModelError, stream_completion
+from .tools.arxiv import ARXIV_TOOL, SEARCH_ARXIV, ArxivSearchError, retrieve_arxiv
 
 
 MAX_SEARCHES_PER_TURN = 3
@@ -22,26 +23,37 @@ def _merge_tool_call(calls: dict[int, JsonObject], fragment: JsonObject) -> None
             call["function"][key] += value
 
 
-def _run_search(function: JsonObject) -> JsonObject:
+def _run_search(
+    function: JsonObject, question: str, options: RetrievalOptions, model: ModelConfig
+) -> JsonObject:
     if function["name"] != SEARCH_ARXIV:
         return {"error": "未知的检索工具。"}
     try:
         arguments = json.loads(function["arguments"])
         if not isinstance(arguments, dict):
             raise ValueError("检索参数必须是 JSON 对象。")
-        return {"papers": search_arxiv(**arguments)}
+        return retrieve_arxiv(**arguments, question=question, options=options, model=model)
     except json.JSONDecodeError:
         return {"error": "检索参数不是有效的 JSON。"}
     except TypeError:
-        return {"error": "请提供 query，可选参数为 max_results 和 sort_by。"}
+        return {"error": "请提供 query，可选参数为 max_results、sort_by 和 filters。"}
     except (ArxivSearchError, ValueError) as error:
         return {"error": str(error)}
 
 
-def stream_turn(messages: list[JsonObject], *, arxiv_enabled: bool) -> Iterator[str]:
+def stream_turn(
+    messages: list[JsonObject],
+    *,
+    arxiv_enabled: bool,
+    retrieval: RetrievalOptions = RetrievalOptions(),
+    model: ModelConfig = ModelConfig(),
+) -> Iterator[str]:
     """流式输出当前回答，成功结束后保存完整的对话和工具消息。"""
     history = messages.copy()
     tools = [ARXIV_TOOL] if arxiv_enabled else []
+    question = next(
+        (message["content"] for message in reversed(messages) if message["role"] == "user"), ""
+    )
     searches_left = MAX_SEARCHES_PER_TURN
     has_text = False
 
@@ -51,7 +63,10 @@ def stream_turn(messages: list[JsonObject], *, arxiv_enabled: bool) -> Iterator[
         calls: dict[int, JsonObject] = {}
         finish_reason = None
 
-        for choice in stream_completion(history, tools, tool_choice="auto" if can_search else "none"):
+        choices = stream_completion(
+            history, tools, tool_choice="auto" if can_search else "none", model=model
+        )
+        for choice in choices:
             delta = choice.get("delta") or {}
             if text := delta.get("content"):
                 if not parts and has_text:
@@ -72,16 +87,16 @@ def stream_turn(messages: list[JsonObject], *, arxiv_enabled: bool) -> Iterator[
 
         tool_calls = [calls[index] for index in sorted(calls)]
         if not can_search or finish_reason != "tool_calls" or not tool_calls:
-            raise DeepSeekError("DeepSeek 返回了意外或未完成的工具调用。")
+            raise ModelError("模型返回了意外或未完成的工具调用。")
         if any(not call["id"] or not call["function"]["name"] for call in tool_calls):
-            raise DeepSeekError("DeepSeek 返回的工具调用缺少标识或名称。")
+            raise ModelError("模型返回的工具调用缺少标识或名称。")
 
         assistant["tool_calls"] = tool_calls
         history.append(assistant)
         for call in tool_calls:
             if searches_left:
                 searches_left -= 1
-                result = _run_search(call["function"])
+                result = _run_search(call["function"], question, retrieval, model)
             else:
                 result = {"error": "本轮已达到 arXiv 检索次数上限。"}
             history.append({

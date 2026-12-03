@@ -1,2 +1,11 @@
+# 可选 deepseek-flash、Qwen2.5-VL-3B-Instruct、Qwen3-VL-4B-Instruct。
+model: deepseek-flash
+local_model_url: http://127.0.0.1:8000/v1  # 本地 Qwen 的兼容 API，启动方式见 docs/local-qwen.md
+
 tools:
   arxiv: true  # 改成 false 关闭 arXiv 检索
+
+retrieval:
+  rewrite: true  # 将问题改写为精炼的英文检索词
+  expand: true   # 补充同义词、缩写和相关术语
+  hyde: false    # 开启本地语义重排。首次加载嵌入模型时按需下载权重

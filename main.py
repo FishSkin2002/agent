@@ -2,12 +2,12 @@ import argparse
 import sys
 
 from utils.agent import stream_turn
-from utils.config import ConfigError, load_arxiv_enabled
-from utils.deepseek import DeepSeekError, JsonObject
+from utils.config import Config, ConfigError, load_config
+from utils.llm import JsonObject, ModelError
 from utils.terminal import print_message_header, print_reply
 
 
-def _chat(arxiv_enabled: bool) -> int:
+def _chat(config: Config) -> int:
     messages: list[JsonObject] = []
     print("输入 /exit 或按 Ctrl+D 退出。")
     while True:
@@ -26,8 +26,12 @@ def _chat(arxiv_enabled: bool) -> int:
         request_messages = [*messages, user_message]
         print_message_header("智能体")
         try:
-            print_reply(stream_turn(request_messages, arxiv_enabled=arxiv_enabled))
-        except DeepSeekError as error:
+            reply = stream_turn(
+                request_messages, arxiv_enabled=config.arxiv_enabled,
+                retrieval=config.retrieval, model=config.model,
+            )
+            print_reply(reply)
+        except ModelError as error:
             print(error, file=sys.stderr)
             continue
 
@@ -40,16 +44,20 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        arxiv_enabled = load_arxiv_enabled()
+        config = load_config()
         if args.prompt is None:
-            return _chat(arxiv_enabled)
+            return _chat(config)
 
         prompt = args.prompt.strip()
         if not prompt:
             parser.error("请输入问题。")
         messages = [{"role": "user", "content": prompt}]
-        print_reply(stream_turn(messages, arxiv_enabled=arxiv_enabled))
-    except (ConfigError, DeepSeekError) as error:
+        reply = stream_turn(
+            messages, arxiv_enabled=config.arxiv_enabled,
+            retrieval=config.retrieval, model=config.model,
+        )
+        print_reply(reply)
+    except (ConfigError, ModelError) as error:
         print(error, file=sys.stderr)
         return 1
     except KeyboardInterrupt:

@@ -8,4 +8,4 @@ tools:
 retrieval:
   rewrite: true  # 提示模型在调用工具前改写英文检索词
   expand: true   # 提示模型在调用工具前补充同义词、缩写和相关术语
-  hyde: false    # 语义模糊时可生成假设摘要，用于补充召回词和本地 BGE 重排
+  hyde: false    # 语义模糊时可生成英文假设摘要，用于本地 BGE 候选重排

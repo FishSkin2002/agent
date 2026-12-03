@@ -64,7 +64,7 @@ class LocalModelTests(unittest.TestCase):
                         self.assertEqual(output.getvalue(), "检索完成。\n")
 
                 self.assertEqual(len(calls), 2)
-                search.assert_called_once_with('all:"semantic search"', 5, "relevance")
+                search.assert_called_once_with('all:"semantic search"', arxiv.MAX_RESULTS, "relevance")
 
     def test_default_deepseek_connection_uses_its_own_credentials_and_options(self):
         def open_request(request, timeout):

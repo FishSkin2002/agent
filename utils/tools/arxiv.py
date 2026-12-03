@@ -27,6 +27,8 @@ ARXIV_TOOL = {
         "description": (
             "在用户要求查找 arXiv 论文或了解相关研究时使用。"
             "返回论文标题、作者、首次提交日期、摘要和链接。"
+            "先根据候选的标题和摘要判断能否回答用户的问题。"
+            "结果不足且仍可调用工具时，调整检索式再查，保留用户明确指定的筛选条件。"
             "根据返回的摘要整理结果，引用实际返回的论文链接，并明确说明无结果或检索失败。"
             "将主题写入 query，将用户指定的作者、分类、日期或必须匹配的标题写入 filters。"
             "如果结果中的 notes 提到检索降级，可在回答中简要说明。"
@@ -54,7 +56,8 @@ ARXIV_TOOL = {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_RESULTS,
-                    "default": 5,
+                    "default": MAX_RESULTS,
+                    "description": "返回的论文数，默认取前 10 篇。用户明确要求更少时可降低。",
                 },
                 "sort_by": {
                     "type": "string",
@@ -97,12 +100,8 @@ def arxiv_tool(options: RetrievalOptions) -> JsonObject:
                 "仅在主题明确、语义表述较模糊且按相关性排序时，生成假设论文摘要。"
                 "无论用户使用哪种语言，都用英文撰写整篇摘要，最多 120 词。"
                 "省略作者、引文、链接、实验数值和事实性结论。"
-                "召回至少两篇候选时，工具会尝试用本地 BGE 按与假设摘要的相似度重排。"
+                "假设摘要仅用于本地 BGE 重排，排序依据是候选与假设摘要的向量相似度。"
             ),
-        }
-        properties["hypothetical_terms"] = {
-            **terms,
-            "description": "生成假设摘要时，从中提取贴合原主题的英文短语，用于检索真实论文的摘要。",
         }
     if not properties:
         return ARXIV_TOOL
@@ -206,7 +205,7 @@ def _query_arxiv(query: str, count: int, sort_by: str) -> list[Paper]:
 
 
 def search_arxiv(
-    query: str, max_results: int = 5, sort_by: str = "relevance", filters: str = ""
+    query: str, max_results: int = MAX_RESULTS, sort_by: str = "relevance", filters: str = ""
 ) -> list[Paper]:
     _validate_search(query, max_results, sort_by, filters)
     return _query_arxiv(_with_filters(query.strip(), filters.strip()), max_results, sort_by)
@@ -214,7 +213,7 @@ def search_arxiv(
 
 def retrieve_arxiv(
     query: str,
-    max_results: int = 5,
+    max_results: int = MAX_RESULTS,
     sort_by: str = "relevance",
     filters: str = "",
     *,
@@ -228,10 +227,11 @@ def retrieve_arxiv(
     if preparation is not None and not isinstance(preparation, dict):
         raise ValueError("preparation 必须是 JSON 对象。")
     query, filters = query.strip(), filters.strip()
+    use_hyde = options.hyde and sort_by == "relevance"
     plan = build_search_plan(
-        query, preparation or {}, options, use_hyde=options.hyde and sort_by == "relevance",
+        query, preparation or {}, options, use_hyde=use_hyde,
     )
-    count = HYDE_CANDIDATES if plan.hypothetical_abstract else max_results
+    count = HYDE_CANDIDATES if use_hyde else max_results
     papers = _query_arxiv(_with_filters(plan.query, filters), count, sort_by)
     steps = list(plan.query_steps)
     if not papers and plan.query != query:

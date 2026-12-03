@@ -31,7 +31,7 @@ def _can_rewrite(query: str) -> bool:
     )
 
 
-def _terms_query(terms: object, field: str = "all") -> str:
+def _terms_query(terms: object) -> str:
     if not isinstance(terms, list):
         return ""
     phrases = []
@@ -39,7 +39,7 @@ def _terms_query(terms: object, field: str = "all") -> str:
         if isinstance(term, str):
             cleaned = " ".join(re.sub(r'["\\]', " ", term).split())
             if 0 < len(cleaned) <= 80:
-                phrases.append(f'{field}:"{cleaned}"')
+                phrases.append(f'all:"{cleaned}"')
     return " AND ".join(dict.fromkeys(phrases))
 
 
@@ -68,11 +68,6 @@ def build_search_plan(
         variants = list(dict.fromkeys(filter(None, variants)))
         if len(variants) > 1:
             steps.append("expand")
-
-    abstract_query = _terms_query(preparation.get("hypothetical_terms"), "abs") if abstract else ""
-    if abstract_query and abstract_query not in variants:
-        variants.append(abstract_query)
-        steps.append("hypothetical_terms")
 
     search_query = " OR ".join(f"({variant})" for variant in variants) if len(variants) > 1 else variants[0]
     return SearchPlan(search_query, abstract, tuple(steps))

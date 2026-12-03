@@ -20,6 +20,20 @@ class ModelError(Exception):
     """模型配置、连接或响应错误。"""
 
 
+def merge_tool_call(calls: dict[int, JsonObject], fragment: JsonObject) -> None:
+    call = calls.setdefault(fragment["index"], {
+        "id": "",
+        "type": "function",
+        "function": {"name": "", "arguments": ""},
+    })
+    if fragment.get("id"):
+        call["id"] = fragment["id"]
+
+    for key, value in (fragment.get("function") or {}).items():
+        if key in ("name", "arguments") and value:
+            call["function"][key] += value
+
+
 def context_window(model: ModelConfig) -> int | None:
     if model.name == DEEPSEEK_MODEL:
         return DEEPSEEK_CONTEXT_WINDOW

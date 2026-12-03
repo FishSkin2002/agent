@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .config import DEEPSEEK_MODEL, ModelConfig, RetrievalOptions
-from .llm import JsonObject, ModelError, stream_completion
+from .llm import JsonObject, ModelError, merge_tool_call, stream_completion
 from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, retrieve_arxiv
 
 
@@ -15,20 +15,6 @@ MAX_SEARCHES_PER_TURN = 3
 class Activity:
     kind: Literal["reasoning", "summary", "tool"]
     text: str
-
-
-def _merge_tool_call(calls: dict[int, JsonObject], fragment: JsonObject) -> None:
-    call = calls.setdefault(fragment["index"], {
-        "id": "",
-        "type": "function",
-        "function": {"name": "", "arguments": ""},
-    })
-    if fragment.get("id"):
-        call["id"] = fragment["id"]
-
-    for key, value in (fragment.get("function") or {}).items():
-        if key in ("name", "arguments") and value:
-            call["function"][key] += value
 
 
 def _run_search(function: JsonObject, options: RetrievalOptions) -> JsonObject:
@@ -97,7 +83,7 @@ def stream_turn(
                 yield text
 
             for fragment in delta.get("tool_calls") or ():
-                _merge_tool_call(calls, fragment)
+                merge_tool_call(calls, fragment)
             if choice.get("finish_reason"):
                 finish_reason = choice["finish_reason"]
 

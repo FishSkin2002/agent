@@ -25,15 +25,23 @@ def print_message_header(role: str, *, context: tuple[int | None, int | None] | 
 
 def _print_text(chunks: Iterator[str | Activity]) -> str:
     parts = []
+    diagnostics = Console(stderr=True)
     try:
         for chunk in chunks:
             if isinstance(chunk, str):
                 print(chunk, end="", flush=True)
                 parts.append(chunk)
+            elif chunk.kind == "query":
+                diagnostics.print(_query_text(chunk.text))
     finally:
         if parts:
             print(flush=True)
     return "".join(parts)
+
+
+def _query_text(query: str) -> Text:
+    printable = "".join(char if char.isprintable() else repr(char)[1:-1] for char in query)
+    return Text(f"检索式 · {printable}", style="dim")
 
 
 class _ReplyDisplay:
@@ -48,7 +56,7 @@ class _ReplyDisplay:
         else:
             kind, text = chunk.kind, chunk.text
 
-        if kind == "tool" or not self.blocks or self.blocks[-1][0] != kind:
+        if kind in {"tool", "query"} or not self.blocks or self.blocks[-1][0] != kind:
             self.blocks.append((kind, StringIO()))
         self.blocks[-1][1].write(text)
 
@@ -63,6 +71,8 @@ class _ReplyDisplay:
                     items.append(Markdown(text))
             elif kind == "tool":
                 items.append(Text(f"调用工具 · {text}", style="dim", no_wrap=True, overflow="ellipsis"))
+            elif kind == "query":
+                items.append(_query_text(text))
             elif thought := text.strip("\r\n"):
                 label = "思考" if kind == "reasoning" else "思路"
                 items.append(Text(f"{label}\n{thought}", style="dim"))
@@ -94,9 +104,11 @@ def print_reply(chunks: Iterator[str | Activity]) -> str:
             transient=True,
             redirect_stdout=False,
             redirect_stderr=False,
-        ):
+        ) as live:
             for chunk in chunks:
                 display.add(chunk)
+                if isinstance(chunk, Activity) and chunk.kind == "query":
+                    live.refresh()
     finally:
         console.print(display.render())
 

@@ -1,10 +1,12 @@
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 
 from rich.markdown import Markdown
 
 from utils.agent import Activity
 from utils.reasoning import SummaryStream
-from utils.terminal import _ReplyDisplay
+from utils.terminal import _ReplyDisplay, print_reply
 
 
 class SummaryStreamTests(unittest.TestCase):
@@ -34,19 +36,33 @@ class ReplyDisplayTests(unittest.TestCase):
         display.add(Activity("reasoning", analysis[:100]))
         display.add(Activity("reasoning", analysis[100:]))
         display.add(Activity("tool", "search_arxiv（arXiv 论文检索）"))
+        display.add(Activity("query", '(all:"dense retrieval") AND (cat:cs.IR)'))
+        display.add(Activity("query", '(all:"paper search") AND (cat:cs.IR)'))
         display.add(Activity("reasoning", "检索完成。\n开始比较摘要。"))
         display.add("**论文摘要**")
 
-        thought, tool, resumed, spacer, answer = display.render().renderables
+        thought, tool, query, fallback, resumed, spacer, answer = display.render().renderables
         self.assertEqual(thought.plain, "思考\n" + analysis)
         self.assertEqual(resumed.plain, "思考\n检索完成。\n开始比较摘要。")
         self.assertEqual(tool.plain, "调用工具 · search_arxiv（arXiv 论文检索）")
         self.assertEqual(thought.style, "dim")
         self.assertEqual(tool.style, "dim")
         self.assertTrue(tool.no_wrap)
+        self.assertEqual(query.plain, '检索式 · (all:"dense retrieval") AND (cat:cs.IR)')
+        self.assertEqual(fallback.plain, '检索式 · (all:"paper search") AND (cat:cs.IR)')
+        self.assertEqual(query.style, "dim")
         self.assertEqual(spacer.plain, "")
         self.assertIsInstance(answer, Markdown)
         self.assertEqual(display.reply.getvalue(), "**论文摘要**")
+
+    def test_query_is_reported_to_stderr_for_redirected_output(self):
+        output, diagnostics = StringIO(), StringIO()
+        with redirect_stdout(output), redirect_stderr(diagnostics):
+            reply = print_reply(iter([Activity("query", 'all:"version [2]\x1b"'), "正文"]))
+
+        self.assertEqual(reply, "正文")
+        self.assertEqual(output.getvalue(), "正文\n")
+        self.assertEqual(diagnostics.getvalue(), '检索式 · all:"version [2]\\x1b"\n')
 
     def test_instruct_summary_uses_its_own_label(self):
         display = _ReplyDisplay()

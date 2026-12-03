@@ -24,9 +24,12 @@ ARXIV_FIELD_LABELS = {
     "id": "论文编号",
     "submitteddate": "提交日期",
 }
-ARXIV_OPERATOR_LABELS = {"AND": "且", "OR": "或", "ANDNOT": "且排除"}
+ARXIV_OPERATOR_LABELS = {"AND": "    ", "OR": " 或 ", "ANDNOT": " 排除 "}
 ARXIV_QUERY_TOKEN = re.compile(
-    r'"(?:\\.|[^"\\])*"|\b(?P<field>[a-z]+)\s*:|(?<=[\s)])(?P<operator>ANDNOT|AND|OR)(?=[\s(])',
+    r'"(?:\\.|[^"\\])*"'
+    r'|\b(?P<field>[a-z]+)\s*:'
+    r'|(?:\s+|(?<=\)))(?P<operator>ANDNOT|AND|OR)(?=[\s(])\s*'
+    r'|(?P<grouping>\(\s*|\s*\))',
     re.IGNORECASE,
 )
 
@@ -65,6 +68,8 @@ def _localize_query_token(token: re.Match[str]) -> str:
         return f"{label}："
     if operator := token["operator"]:
         return ARXIV_OPERATOR_LABELS[operator.upper()]
+    if token["grouping"]:
+        return ""
     return token[0]
 
 

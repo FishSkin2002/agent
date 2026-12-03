@@ -36,7 +36,7 @@ class ReplyDisplayTests(unittest.TestCase):
         display.add(Activity("reasoning", analysis[:100]))
         display.add(Activity("reasoning", analysis[100:]))
         display.add(Activity("tool", "search_arxiv（arXiv 论文检索）"))
-        display.add(Activity("query", '(all:"dense retrieval") AND (cat:cs.IR)'))
+        display.add(Activity("query", '( all:"dense retrieval" )   AND  ( cat:cs.IR )'))
         display.add(Activity("query", '(au:Vaswani OR ti:"paper search") ANDNOT (abs:"cat:cs.IR")'))
         display.add(Activity("reasoning", "检索完成。\n开始比较摘要。"))
         display.add("**论文摘要**")
@@ -48,8 +48,8 @@ class ReplyDisplayTests(unittest.TestCase):
         self.assertEqual(thought.style, "dim")
         self.assertEqual(tool.style, "dim")
         self.assertTrue(tool.no_wrap)
-        self.assertEqual(query.plain, '检索式 · (全部："dense retrieval") 且 (学科：cs.IR)')
-        self.assertEqual(fallback.plain, '检索式 · (作者：Vaswani 或 标题："paper search") 且排除 (摘要："cat:cs.IR")')
+        self.assertEqual(query.plain, '检索式 · 全部："dense retrieval"    学科：cs.IR')
+        self.assertEqual(fallback.plain, '检索式 · 作者：Vaswani 或 标题："paper search" 排除 摘要："cat:cs.IR"')
         self.assertEqual(query.style, "dim")
         self.assertEqual(spacer.plain, "")
         self.assertIsInstance(answer, Markdown)
@@ -57,12 +57,13 @@ class ReplyDisplayTests(unittest.TestCase):
 
     def test_query_is_reported_to_stderr_for_redirected_output(self):
         output, diagnostics = StringIO(), StringIO()
+        query = 'all:"(cat: [2]) AND \x1b" AND cat:cs.IR'
         with redirect_stdout(output), redirect_stderr(diagnostics):
-            reply = print_reply(iter([Activity("query", 'all:"cat: [2]\x1b"'), "正文"]))
+            reply = print_reply(iter([Activity("query", query), "正文"]))
 
         self.assertEqual(reply, "正文")
         self.assertEqual(output.getvalue(), "正文\n")
-        self.assertEqual(diagnostics.getvalue(), '检索式 · 全部："cat: [2]\\x1b"\n')
+        self.assertEqual(diagnostics.getvalue(), '检索式 · 全部："(cat: [2]) AND \\x1b"    学科：cs.IR\n')
 
     def test_instruct_summary_uses_its_own_label(self):
         display = _ReplyDisplay()

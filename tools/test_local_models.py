@@ -75,7 +75,7 @@ class LocalModelTests(unittest.TestCase):
             self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
             payload = json.loads(request.data)
             self.assertEqual(payload["model"], "deepseek-flash")
-            self.assertEqual(payload["thinking"], {"type": "disabled"})
+            self.assertEqual(payload["thinking"], {"type": "enabled"})
             return completion({"delta": {"content": "回答"}})
 
         with patch.object(llm, "_load_api_key", return_value="test-key"), patch.object(

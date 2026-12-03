@@ -7,7 +7,8 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from .config import DEEPSEEK_MODEL, ModelConfig
+from .config import DEEPSEEK_MODEL, QWEN_INSTRUCT_MODELS, QWEN_THINKING_MODEL, ModelConfig
+from .reasoning import SUMMARY_INSTRUCTION, SummaryStream
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
@@ -51,13 +52,27 @@ def stream_completion(
     is_deepseek = model.name == DEEPSEEK_MODEL
     backend = "DeepSeek" if is_deepseek else f"本地模型 {model.name}"
     endpoint = DEEPSEEK_URL if is_deepseek else f"{model.local_url}/chat/completions"
+
+    summary = None
+    if model.name in QWEN_INSTRUCT_MODELS and not json_output:
+        summary = SummaryStream()
+        system_message = {"role": "system", "content": SUMMARY_INSTRUCTION}
+        if messages and messages[0]["role"] == "system":
+            system_message["content"] = f"{messages[0]['content']}\n\n{SUMMARY_INSTRUCTION}"
+            messages = [system_message, *messages[1:]]
+        else:
+            messages = [system_message, *messages]
+
     payload: JsonObject = {"model": model.name, "messages": messages, "stream": True}
     if is_deepseek:
-        payload["thinking"] = {"type": "disabled"}
+        payload["thinking"] = {"type": "enabled"}
     if tools:
         payload.update(tools=tools, tool_choice=tool_choice)
     if json_output:
-        payload.update(response_format={"type": "json_object"}, max_tokens=700)
+        native_thinking = is_deepseek or model.name == QWEN_THINKING_MODEL
+        payload.update(response_format={"type": "json_object"}, max_tokens=2048 if native_thinking else 700)
+        if is_deepseek:
+            payload["reasoning_effort"] = "low"
 
     request = Request(
         endpoint,
@@ -78,6 +93,8 @@ def stream_completion(
                     continue
                 data = line[5:].strip()
                 if data == b"[DONE]":
+                    if summary and (tail := summary.finish()):
+                        yield {"delta": {"content": tail}}
                     return
 
                 chunk = json.loads(data)
@@ -85,7 +102,14 @@ def stream_completion(
                     raise ModelError(f"{backend}在生成回答时返回了错误。")
                 choices = chunk.get("choices", [])
                 if choices:
-                    yield choices[0]
+                    choice = choices[0]
+                    delta = choice.get("delta") or {}
+                    if summary and (text := delta.get("content")):
+                        thought, answer = summary.feed(text)
+                        choice = {**choice, "delta": {
+                            **delta, "content": answer, "analysis_summary": thought,
+                        }}
+                    yield choice
     except HTTPError as error:
         error.close()
         if not is_deepseek and error.code == 404:

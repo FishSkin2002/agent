@@ -1,12 +1,20 @@
 import json
 from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Literal
 
-from .config import ModelConfig, RetrievalOptions
+from .config import DEEPSEEK_MODEL, ModelConfig, RetrievalOptions
 from .llm import JsonObject, ModelError, stream_completion
 from .tools.arxiv import ARXIV_TOOL, SEARCH_ARXIV, ArxivSearchError, retrieve_arxiv
 
 
 MAX_SEARCHES_PER_TURN = 3
+
+
+@dataclass(frozen=True)
+class Activity:
+    kind: Literal["reasoning", "summary", "tool"]
+    text: str
 
 
 def _merge_tool_call(calls: dict[int, JsonObject], fragment: JsonObject) -> None:
@@ -47,8 +55,8 @@ def stream_turn(
     arxiv_enabled: bool,
     retrieval: RetrievalOptions = RetrievalOptions(),
     model: ModelConfig = ModelConfig(),
-) -> Iterator[str]:
-    """流式输出当前回答，成功结束后保存完整的对话和工具消息。"""
+) -> Iterator[str | Activity]:
+    """流式输出回答和活动，成功结束后保存完整的对话与工具消息。"""
     history = messages.copy()
     tools = [ARXIV_TOOL] if arxiv_enabled else []
     question = next(
@@ -60,6 +68,8 @@ def stream_turn(
     while True:
         can_search = arxiv_enabled and searches_left > 0
         parts = []
+        reasoning_parts = []
+        reasoning_field = "reasoning_content" if model.name == DEEPSEEK_MODEL else None
         calls: dict[int, JsonObject] = {}
         finish_reason = None
 
@@ -68,6 +78,14 @@ def stream_turn(
         )
         for choice in choices:
             delta = choice.get("delta") or {}
+            if reasoning := delta.get("reasoning_content") or delta.get("reasoning"):
+                reasoning_field = reasoning_field or (
+                    "reasoning_content" if delta.get("reasoning_content") else "reasoning"
+                )
+                reasoning_parts.append(reasoning)
+                yield Activity("reasoning", reasoning)
+            if summary := delta.get("analysis_summary"):
+                yield Activity("summary", summary)
             if text := delta.get("content"):
                 if not parts and has_text:
                     yield "\n\n"
@@ -81,6 +99,8 @@ def stream_turn(
                 finish_reason = choice["finish_reason"]
 
         assistant: JsonObject = {"role": "assistant", "content": "".join(parts)}
+        if reasoning_field and (reasoning_parts or tools):
+            assistant[reasoning_field] = "".join(reasoning_parts)
         if not calls and finish_reason != "tool_calls":
             messages[:] = [*history, assistant]
             return
@@ -96,7 +116,10 @@ def stream_turn(
         for call in tool_calls:
             if searches_left:
                 searches_left -= 1
-                result = _run_search(call["function"], question, retrieval, model)
+                function = call["function"]
+                if function["name"] == SEARCH_ARXIV:
+                    yield Activity("tool", f"{SEARCH_ARXIV}（arXiv 论文检索）")
+                result = _run_search(function, question, retrieval, model)
             else:
                 result = {"error": "本轮已达到 arXiv 检索次数上限。"}
             history.append({

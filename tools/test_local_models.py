@@ -31,19 +31,16 @@ class LocalModelTests(unittest.TestCase):
                     self.assertNotIn("thinking", payload)
                     calls.append(payload)
                     if len(calls) == 1:
-                        self.assertEqual(payload["tools"], [arxiv.ARXIV_TOOL])
+                        self.assertEqual(payload["tools"], [arxiv.arxiv_tool(config.RetrievalOptions(rewrite=True))])
+                        arguments = {"query": "all:search", "preparation": {"rewrite": ["semantic search"]}}
                         return completion(
                             {"delta": {"tool_calls": [{
                                 "index": 0, "id": "call_1", "function": {
-                                    "name": "search_arxiv", "arguments": '{"query":"all:search"}'
+                                    "name": "search_arxiv", "arguments": json.dumps(arguments),
                                 },
                             }]}},
                             {"delta": {}, "finish_reason": "tool_calls"},
                         )
-                    if len(calls) == 2:
-                        self.assertEqual(payload["response_format"], {"type": "json_object"})
-                        self.assertNotIn("tools", payload)
-                        return completion({"delta": {"content": '{"rewrite":["semantic search"]}'}})
 
                     self.assertEqual(payload["messages"][-1]["role"], "tool")
                     self.assertEqual(payload["messages"][-1]["tool_call_id"], "call_1")
@@ -66,7 +63,7 @@ class LocalModelTests(unittest.TestCase):
                         self.assertEqual(main.main(), 0)
                         self.assertEqual(output.getvalue(), "检索完成。\n")
 
-                self.assertEqual(len(calls), 3)
+                self.assertEqual(len(calls), 2)
                 search.assert_called_once_with('all:"semantic search"', 5, "relevance")
 
     def test_default_deepseek_connection_uses_its_own_credentials_and_options(self):

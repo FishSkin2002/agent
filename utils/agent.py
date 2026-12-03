@@ -5,7 +5,7 @@ from typing import Literal
 
 from .config import DEEPSEEK_MODEL, ModelConfig, RetrievalOptions
 from .llm import JsonObject, ModelError, stream_completion
-from .tools.arxiv import ARXIV_TOOL, SEARCH_ARXIV, ArxivSearchError, retrieve_arxiv
+from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, retrieve_arxiv
 
 
 MAX_SEARCHES_PER_TURN = 3
@@ -31,20 +31,18 @@ def _merge_tool_call(calls: dict[int, JsonObject], fragment: JsonObject) -> None
             call["function"][key] += value
 
 
-def _run_search(
-    function: JsonObject, question: str, options: RetrievalOptions, model: ModelConfig
-) -> JsonObject:
+def _run_search(function: JsonObject, options: RetrievalOptions) -> JsonObject:
     if function["name"] != SEARCH_ARXIV:
         return {"error": "未知的检索工具。"}
     try:
         arguments = json.loads(function["arguments"])
         if not isinstance(arguments, dict):
             raise ValueError("检索参数必须是 JSON 对象。")
-        return retrieve_arxiv(**arguments, question=question, options=options, model=model)
+        return retrieve_arxiv(**arguments, options=options)
     except json.JSONDecodeError:
         return {"error": "检索参数不是有效的 JSON。"}
     except TypeError:
-        return {"error": "请提供 query，可选参数为 max_results、sort_by 和 filters。"}
+        return {"error": "请按工具定义提供 query 和可选参数。"}
     except (ArxivSearchError, ValueError) as error:
         return {"error": str(error)}
 
@@ -59,10 +57,7 @@ def stream_turn(
 ) -> Iterator[str | Activity]:
     """流式输出回答和活动，成功结束后保存完整的对话与工具消息。"""
     history = messages.copy()
-    tools = [ARXIV_TOOL] if arxiv_enabled else []
-    question = next(
-        (message["content"] for message in reversed(messages) if message["role"] == "user"), ""
-    )
+    tools = [arxiv_tool(retrieval)] if arxiv_enabled else []
     searches_left = MAX_SEARCHES_PER_TURN
     has_text = False
 
@@ -129,7 +124,7 @@ def stream_turn(
                 function = call["function"]
                 if function["name"] == SEARCH_ARXIV:
                     yield Activity("tool", f"{SEARCH_ARXIV}（arXiv 论文检索）")
-                result = _run_search(function, question, retrieval, model)
+                result = _run_search(function, retrieval)
             else:
                 result = {"error": "本轮已达到 arXiv 检索次数上限。"}
             history.append({

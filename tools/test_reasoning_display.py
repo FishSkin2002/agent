@@ -48,8 +48,9 @@ class ReplyDisplayTests(unittest.TestCase):
         self.assertEqual(thought.style, "dim")
         self.assertEqual(tool.style, "dim")
         self.assertTrue(tool.no_wrap)
-        self.assertEqual(query.plain, '检索式 · (all:"dense retrieval") AND (cat:cs.IR)')
-        self.assertEqual(fallback.plain, '检索式 · (all:"paper search") AND (cat:cs.IR)')
+        fields = "字段说明 · all = 所有可检索字段 · cat = 学科分类"
+        self.assertEqual(query.plain, f'检索式 · (all:"dense retrieval") AND (cat:cs.IR)\n{fields}')
+        self.assertEqual(fallback.plain, f'检索式 · (all:"paper search") AND (cat:cs.IR)\n{fields}')
         self.assertEqual(query.style, "dim")
         self.assertEqual(spacer.plain, "")
         self.assertIsInstance(answer, Markdown)
@@ -58,11 +59,11 @@ class ReplyDisplayTests(unittest.TestCase):
     def test_query_is_reported_to_stderr_for_redirected_output(self):
         output, diagnostics = StringIO(), StringIO()
         with redirect_stdout(output), redirect_stderr(diagnostics):
-            reply = print_reply(iter([Activity("query", 'all:"version [2]\x1b"'), "正文"]))
+            reply = print_reply(iter([Activity("query", 'all:"cat: [2]\x1b"'), "正文"]))
 
         self.assertEqual(reply, "正文")
         self.assertEqual(output.getvalue(), "正文\n")
-        self.assertEqual(diagnostics.getvalue(), '检索式 · all:"version [2]\\x1b"\n')
+        self.assertEqual(diagnostics.getvalue(), '检索式 · all:"cat: [2]\\x1b"\n字段说明 · all = 所有可检索字段\n')
 
     def test_instruct_summary_uses_its_own_label(self):
         display = _ReplyDisplay()

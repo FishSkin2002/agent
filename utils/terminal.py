@@ -1,3 +1,4 @@
+import re
 import sys
 from collections.abc import Iterator
 from io import StringIO
@@ -9,6 +10,12 @@ from rich.segment import SegmentLines
 from rich.text import Text
 
 from .agent import Activity
+
+
+ARXIV_FIELD_LABELS = {
+    "all": "所有可检索字段",
+    "cat": "学科分类",
+}
 
 
 def print_message_header(role: str, *, context: tuple[int | None, int | None] | None = None) -> None:
@@ -41,7 +48,13 @@ def _print_text(chunks: Iterator[str | Activity]) -> str:
 
 def _query_text(query: str) -> Text:
     printable = "".join(char if char.isprintable() else repr(char)[1:-1] for char in query)
-    return Text(f"检索式 · {printable}", style="dim")
+    text = Text(f"检索式 · {printable}", style="dim")
+    matches = re.findall(r'"(?:\\.|[^"\\])*"|\b([a-z]+)\s*:', query, re.IGNORECASE)
+    fields = dict.fromkeys(field.lower() for field in matches)
+    labels = [f"{field} = {ARXIV_FIELD_LABELS[field]}" for field in fields if field in ARXIV_FIELD_LABELS]
+    if labels:
+        text.append("\n字段说明 · " + " · ".join(labels))
+    return text
 
 
 class _ReplyDisplay:

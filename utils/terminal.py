@@ -11,9 +11,6 @@ from rich.text import Text
 from .agent import Activity
 
 
-THOUGHT_PREVIEW_CHARS = 160
-
-
 def print_message_header(role: str) -> None:
     console = Console()
     background = "bright_magenta" if role == "智能体" else "bright_cyan"
@@ -37,28 +34,30 @@ def _print_text(chunks: Iterator[str | Activity]) -> str:
 class _ReplyDisplay:
     def __init__(self) -> None:
         self.reply = StringIO()
-        self.thought: tuple[str, str] = ("", "")
-        self.tools: list[str] = []
+        self.activities: list[tuple[str, StringIO]] = []
 
     def add(self, chunk: str | Activity) -> None:
         if isinstance(chunk, str):
             self.reply.write(chunk)
-        elif chunk.kind == "tool":
-            self.tools.append(chunk.text)
-        else:
-            label, text = self.thought
-            next_label = "思考" if chunk.kind == "reasoning" else "思路"
-            if next_label != label:
-                text = ""
-            self.thought = (next_label, (text + chunk.text)[-THOUGHT_PREVIEW_CHARS:])
+            return
+
+        if chunk.kind != "tool" and self.activities and self.activities[-1][0] == chunk.kind:
+            self.activities[-1][1].write(chunk.text)
+            return
+
+        content = StringIO()
+        content.write(chunk.text)
+        self.activities.append((chunk.kind, content))
 
     def render(self) -> Group:
-        label, thought = self.thought
         items = []
-        if preview := " ".join(thought.split()):
-            items.append(Text(f"{label} · {preview}", style="dim", no_wrap=True, overflow="ellipsis"))
-        for tool in self.tools:
-            items.append(Text(f"调用工具 · {tool}", style="dim", no_wrap=True, overflow="ellipsis"))
+        for kind, activity in self.activities:
+            text = activity.getvalue()
+            if kind == "tool":
+                items.append(Text(f"调用工具 · {text}", style="dim", no_wrap=True, overflow="ellipsis"))
+            elif thought := text.strip("\r\n"):
+                label = "思考" if kind == "reasoning" else "思路"
+                items.append(Text(f"{label}\n{thought}", style="dim"))
         if reply := self.reply.getvalue():
             if items:
                 items.append(Text())

@@ -4,7 +4,7 @@ from rich.markdown import Markdown
 
 from utils.agent import Activity
 from utils.reasoning import SummaryStream
-from utils.terminal import THOUGHT_PREVIEW_CHARS, _ReplyDisplay
+from utils.terminal import _ReplyDisplay
 
 
 class SummaryStreamTests(unittest.TestCase):
@@ -30,18 +30,20 @@ class SummaryStreamTests(unittest.TestCase):
 class ReplyDisplayTests(unittest.TestCase):
     def test_activity_has_muted_style_and_does_not_change_the_markdown(self):
         display = _ReplyDisplay()
-        display.add(Activity("reasoning", "依据 " * THOUGHT_PREVIEW_CHARS + "最新思考"))
+        analysis = "很长的检索依据\n" * 40 + "准备检索"
+        display.add(Activity("reasoning", analysis[:100]))
+        display.add(Activity("reasoning", analysis[100:]))
         display.add(Activity("tool", "search_arxiv（arXiv 论文检索）"))
+        display.add(Activity("reasoning", "检索完成。\n开始比较摘要。"))
         display.add("**论文摘要**")
 
-        thought, tool, spacer, answer = display.render().renderables
-        self.assertTrue(thought.plain.startswith("思考 · "))
-        self.assertTrue(thought.plain.endswith("最新思考"))
-        self.assertLessEqual(len(thought.plain), THOUGHT_PREVIEW_CHARS + len("思考 · "))
+        thought, tool, resumed, spacer, answer = display.render().renderables
+        self.assertEqual(thought.plain, "思考\n" + analysis)
+        self.assertEqual(resumed.plain, "思考\n检索完成。\n开始比较摘要。")
         self.assertEqual(tool.plain, "调用工具 · search_arxiv（arXiv 论文检索）")
         self.assertEqual(thought.style, "dim")
         self.assertEqual(tool.style, "dim")
-        self.assertTrue(thought.no_wrap)
+        self.assertTrue(tool.no_wrap)
         self.assertEqual(spacer.plain, "")
         self.assertIsInstance(answer, Markdown)
         self.assertEqual(display.reply.getvalue(), "**论文摘要**")
@@ -50,4 +52,4 @@ class ReplyDisplayTests(unittest.TestCase):
         display = _ReplyDisplay()
         display.add(Activity("summary", "先查标题和摘要"))
         (thought,) = display.render().renderables
-        self.assertEqual(thought.plain, "思路 · 先查标题和摘要")
+        self.assertEqual(thought.plain, "思路\n先查标题和摘要")

@@ -38,7 +38,7 @@ vllm serve ./models/Qwen3-VL-4B-Thinking \
   --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3
 ```
 
-Thinking 版的推理流以淡色预览显示，Instruct 版会生成简短的思路摘要。工具调用提示显示在回答上方。 [vLLM 推理流](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)
+Thinking 版的推理内容以淡色多行展开，Instruct 版会生成简短的思路摘要。调用工具时显示一行淡色提示和工具名。 [vLLM 推理流](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)
 
 在 `config.yaml` 选择正在运行的模型。服务使用其他地址时，调整 `local_model_url`。
 

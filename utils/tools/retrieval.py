@@ -3,12 +3,14 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from math import hypot
+from pathlib import Path
 
 from ..config import RetrievalOptions
 from ..deepseek import DeepSeekError, JsonObject, stream_completion
 
 
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+EMBEDDING_CACHE_DIR = Path(__file__).resolve().parents[2] / "models"
 
 
 @dataclass(frozen=True)
@@ -113,7 +115,11 @@ def _embedding_model():
         from fastembed import TextEmbedding
     except ImportError as error:
         raise EmbeddingError("HyDE 需要安装 requirements-hyde.txt 中的 FastEmbed。") from error
-    return TextEmbedding(model_name=EMBEDDING_MODEL, providers=["CPUExecutionProvider"])
+    return TextEmbedding(
+        model_name=EMBEDDING_MODEL,
+        cache_dir=str(EMBEDDING_CACHE_DIR),
+        providers=["CPUExecutionProvider"],
+    )
 
 
 def rank_passages(hypothetical_abstract: str, passages: list[str]) -> list[int]:

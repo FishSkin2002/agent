@@ -13,9 +13,22 @@ from .agent import Activity
 
 
 ARXIV_FIELD_LABELS = {
-    "all": "所有可检索字段",
-    "cat": "学科分类",
+    "all": "全部",
+    "cat": "学科",
+    "ti": "标题",
+    "au": "作者",
+    "abs": "摘要",
+    "co": "备注",
+    "jr": "期刊出处",
+    "rn": "报告编号",
+    "id": "论文编号",
+    "submitteddate": "提交日期",
 }
+ARXIV_OPERATOR_LABELS = {"AND": "且", "OR": "或", "ANDNOT": "且排除"}
+ARXIV_QUERY_TOKEN = re.compile(
+    r'"(?:\\.|[^"\\])*"|\b(?P<field>[a-z]+)\s*:|(?<=[\s)])(?P<operator>ANDNOT|AND|OR)(?=[\s(])',
+    re.IGNORECASE,
+)
 
 
 def print_message_header(role: str, *, context: tuple[int | None, int | None] | None = None) -> None:
@@ -46,15 +59,19 @@ def _print_text(chunks: Iterator[str | Activity]) -> str:
     return "".join(parts)
 
 
+def _localize_query_token(token: re.Match[str]) -> str:
+    field = token["field"]
+    if field and (label := ARXIV_FIELD_LABELS.get(field.lower())):
+        return f"{label}："
+    if operator := token["operator"]:
+        return ARXIV_OPERATOR_LABELS[operator.upper()]
+    return token[0]
+
+
 def _query_text(query: str) -> Text:
-    printable = "".join(char if char.isprintable() else repr(char)[1:-1] for char in query)
-    text = Text(f"检索式 · {printable}", style="dim")
-    matches = re.findall(r'"(?:\\.|[^"\\])*"|\b([a-z]+)\s*:', query, re.IGNORECASE)
-    fields = dict.fromkeys(field.lower() for field in matches)
-    labels = [f"{field} = {ARXIV_FIELD_LABELS[field]}" for field in fields if field in ARXIV_FIELD_LABELS]
-    if labels:
-        text.append("\n字段说明 · " + " · ".join(labels))
-    return text
+    localized = ARXIV_QUERY_TOKEN.sub(_localize_query_token, query)
+    printable = "".join(char if char.isprintable() else repr(char)[1:-1] for char in localized)
+    return Text(f"检索式 · {printable}", style="dim")
 
 
 class _ReplyDisplay:

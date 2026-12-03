@@ -37,7 +37,7 @@ class ReplyDisplayTests(unittest.TestCase):
         display.add(Activity("reasoning", analysis[100:]))
         display.add(Activity("tool", "search_arxiv（arXiv 论文检索）"))
         display.add(Activity("query", '(all:"dense retrieval") AND (cat:cs.IR)'))
-        display.add(Activity("query", '(all:"paper search") AND (cat:cs.IR)'))
+        display.add(Activity("query", '(au:Vaswani OR ti:"paper search") ANDNOT (abs:"cat:cs.IR")'))
         display.add(Activity("reasoning", "检索完成。\n开始比较摘要。"))
         display.add("**论文摘要**")
 
@@ -48,9 +48,8 @@ class ReplyDisplayTests(unittest.TestCase):
         self.assertEqual(thought.style, "dim")
         self.assertEqual(tool.style, "dim")
         self.assertTrue(tool.no_wrap)
-        fields = "字段说明 · all = 所有可检索字段 · cat = 学科分类"
-        self.assertEqual(query.plain, f'检索式 · (all:"dense retrieval") AND (cat:cs.IR)\n{fields}')
-        self.assertEqual(fallback.plain, f'检索式 · (all:"paper search") AND (cat:cs.IR)\n{fields}')
+        self.assertEqual(query.plain, '检索式 · (全部："dense retrieval") 且 (学科：cs.IR)')
+        self.assertEqual(fallback.plain, '检索式 · (作者：Vaswani 或 标题："paper search") 且排除 (摘要："cat:cs.IR")')
         self.assertEqual(query.style, "dim")
         self.assertEqual(spacer.plain, "")
         self.assertIsInstance(answer, Markdown)
@@ -63,7 +62,7 @@ class ReplyDisplayTests(unittest.TestCase):
 
         self.assertEqual(reply, "正文")
         self.assertEqual(output.getvalue(), "正文\n")
-        self.assertEqual(diagnostics.getvalue(), '检索式 · all:"cat: [2]\\x1b"\n字段说明 · all = 所有可检索字段\n')
+        self.assertEqual(diagnostics.getvalue(), '检索式 · 全部："cat: [2]\\x1b"\n')
 
     def test_instruct_summary_uses_its_own_label(self):
         display = _ReplyDisplay()

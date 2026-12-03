@@ -1,4 +1,5 @@
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from math import hypot
@@ -31,7 +32,11 @@ def _can_rewrite(query: str) -> bool:
     )
 
 
-def _terms_query(terms: object, field: str = "all") -> str:
+def _arxiv_phrase(term: str, field: str) -> str:
+    return f'{field}:"{term}"'
+
+
+def _terms_query(terms: object, field: str, format_phrase: Callable[[str, str], str]) -> str:
     if not isinstance(terms, list):
         return ""
     phrases = []
@@ -39,8 +44,8 @@ def _terms_query(terms: object, field: str = "all") -> str:
         if isinstance(term, str):
             cleaned = " ".join(re.sub(r'["\\]', " ", term).split())
             if 0 < len(cleaned) <= 80:
-                phrases.append(f'{field}:"{cleaned}"')
-    return " AND ".join(dict.fromkeys(phrases))
+                phrases.append(format_phrase(cleaned, field))
+    return " AND ".join(dict.fromkeys(filter(None, phrases)))
 
 
 def build_search_plan(
@@ -49,27 +54,28 @@ def build_search_plan(
     options: RetrievalOptions,
     *,
     use_hyde: bool,
+    format_phrase: Callable[[str, str], str] = _arxiv_phrase,
 ) -> SearchPlan:
-    """Build the arXiv query from the arguments the model already prepared."""
+    """Build a Boolean search query from the arguments the model prepared."""
     raw_abstract = preparation.get("hypothetical_abstract") if use_hyde else None
     abstract = " ".join(raw_abstract[:1500].split()[:120]) if isinstance(raw_abstract, str) else ""
     if not _can_rewrite(query):
         return SearchPlan(query, abstract)
 
     steps = []
-    primary = _terms_query(preparation.get("rewrite")) if options.rewrite else ""
+    primary = _terms_query(preparation.get("rewrite"), "all", format_phrase) if options.rewrite else ""
     if primary and primary != query:
         steps.append("rewrite")
     variants = [primary or query]
 
     alternatives = preparation.get("expand") if options.expand else None
     if isinstance(alternatives, list):
-        variants.extend(_terms_query(terms) for terms in alternatives[:3])
+        variants.extend(_terms_query(terms, "all", format_phrase) for terms in alternatives[:3])
         variants = list(dict.fromkeys(filter(None, variants)))
         if len(variants) > 1:
             steps.append("expand")
 
-    abstract_query = _terms_query(preparation.get("hypothetical_terms"), "abs") if abstract else ""
+    abstract_query = _terms_query(preparation.get("hypothetical_terms"), "abs", format_phrase) if abstract else ""
     if abstract_query and abstract_query not in variants:
         variants.append(abstract_query)
         steps.append("hypothetical_terms")

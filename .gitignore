@@ -1,3 +1,4 @@
 /.env
+/.litsearch/
 /models/
 __pycache__/

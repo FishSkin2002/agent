@@ -3,7 +3,7 @@ import sys
 
 from utils.agent import stream_turn
 from utils.config import Config, ConfigError, load_config
-from utils.deepseek import DeepSeekError, JsonObject
+from utils.llm import JsonObject, ModelError
 from utils.terminal import print_message_header, print_reply
 
 
@@ -27,10 +27,11 @@ def _chat(config: Config) -> int:
         print_message_header("智能体")
         try:
             reply = stream_turn(
-                request_messages, arxiv_enabled=config.arxiv_enabled, retrieval=config.retrieval
+                request_messages, arxiv_enabled=config.arxiv_enabled,
+                retrieval=config.retrieval, model=config.model,
             )
             print_reply(reply)
-        except DeepSeekError as error:
+        except ModelError as error:
             print(error, file=sys.stderr)
             continue
 
@@ -51,9 +52,12 @@ def main() -> int:
         if not prompt:
             parser.error("请输入问题。")
         messages = [{"role": "user", "content": prompt}]
-        reply = stream_turn(messages, arxiv_enabled=config.arxiv_enabled, retrieval=config.retrieval)
+        reply = stream_turn(
+            messages, arxiv_enabled=config.arxiv_enabled,
+            retrieval=config.retrieval, model=config.model,
+        )
         print_reply(reply)
-    except (ConfigError, DeepSeekError) as error:
+    except (ConfigError, ModelError) as error:
         print(error, file=sys.stderr)
         return 1
     except KeyboardInterrupt:

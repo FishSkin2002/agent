@@ -6,8 +6,8 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
-from ..config import RetrievalOptions
-from ..deepseek import JsonObject
+from ..config import ModelConfig, RetrievalOptions
+from ..llm import JsonObject
 from .retrieval import EmbeddingError, plan_search, rank_passages
 
 
@@ -166,6 +166,7 @@ def retrieve_arxiv(
     *,
     question: str,
     options: RetrievalOptions,
+    model: ModelConfig = ModelConfig(),
 ) -> JsonObject:
     use_hyde = options.hyde and sort_by == "relevance"
     if not (options.rewrite or options.expand or use_hyde):
@@ -173,7 +174,7 @@ def retrieve_arxiv(
 
     _validate_search(query, max_results, sort_by, filters)
     query, filters = query.strip(), filters.strip()
-    plan = plan_search(query, question, options, use_hyde=use_hyde)
+    plan = plan_search(query, question, options, use_hyde=use_hyde, model=model)
     count = HYDE_CANDIDATES if plan.hypothetical_abstract else max_results
     papers = _query_arxiv(_with_filters(plan.query, filters), count, sort_by)
     if not papers and plan.query != query:

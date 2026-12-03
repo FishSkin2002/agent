@@ -140,4 +140,6 @@ class RetrievalTests(unittest.TestCase):
                 list(agent.stream_turn(messages, arxiv_enabled=True, retrieval=options)),
                 ["找到以下论文。"],
             )
-        search.assert_called_once_with(query="all:retrieval", question=query, options=options)
+        search.assert_called_once_with(
+            query="all:retrieval", question=query, options=options, model=config.ModelConfig()
+        )

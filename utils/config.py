@@ -1,10 +1,14 @@
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 
 
 CONFIG_FILE = Path(__file__).resolve().parents[1] / "config.yaml"
+DEEPSEEK_MODEL = "deepseek-flash"
+CHAT_MODELS = (DEEPSEEK_MODEL, "Qwen2.5-VL-3B-Instruct", "Qwen3-VL-4B-Instruct")
+DEFAULT_LOCAL_URL = "http://127.0.0.1:8000/v1"
 
 
 class ConfigError(Exception):
@@ -19,9 +23,16 @@ class RetrievalOptions:
 
 
 @dataclass(frozen=True)
+class ModelConfig:
+    name: str = DEEPSEEK_MODEL
+    local_url: str = DEFAULT_LOCAL_URL
+
+
+@dataclass(frozen=True)
 class Config:
     arxiv_enabled: bool = False
     retrieval: RetrievalOptions = RetrievalOptions()
+    model: ModelConfig = ModelConfig()
 
 
 def _read_switches(config: dict, section: str, names: tuple[str, ...]) -> dict[str, bool]:
@@ -37,6 +48,29 @@ def _read_switches(config: dict, section: str, names: tuple[str, ...]) -> dict[s
     return result
 
 
+def _read_model(config: dict) -> ModelConfig:
+    name = config.get("model", DEEPSEEK_MODEL)
+    if name not in CHAT_MODELS:
+        raise ConfigError(f"config.yaml 中的 model 可选 {'、'.join(CHAT_MODELS)}。")
+
+    local_url = config.get("local_model_url", DEFAULT_LOCAL_URL)
+    error_message = f"local_model_url 必须是有效的 HTTP 或 HTTPS API 地址，例如 {DEFAULT_LOCAL_URL}。"
+    if not isinstance(local_url, str):
+        raise ConfigError(error_message)
+    local_url = local_url.strip().rstrip("/")
+    try:
+        parts = urlsplit(local_url)
+        port = parts.port
+    except ValueError as error:
+        raise ConfigError(error_message) from error
+    if (
+        parts.scheme not in ("http", "https") or not parts.hostname
+        or port == 0 or parts.username is not None or parts.query or parts.fragment
+    ):
+        raise ConfigError(error_message)
+    return ModelConfig(name=name, local_url=local_url)
+
+
 def load_config() -> Config:
     try:
         with CONFIG_FILE.open(encoding="utf-8") as file:
@@ -50,4 +84,6 @@ def load_config() -> Config:
         raise ConfigError("config.yaml 必须是一个映射。")
     tools = _read_switches(config, "tools", ("arxiv",))
     retrieval = _read_switches(config, "retrieval", ("rewrite", "expand", "hyde"))
-    return Config(arxiv_enabled=tools["arxiv"], retrieval=RetrievalOptions(**retrieval))
+    return Config(
+        arxiv_enabled=tools["arxiv"], retrieval=RetrievalOptions(**retrieval), model=_read_model(config)
+    )

@@ -5,8 +5,8 @@ from functools import lru_cache
 from math import hypot
 from pathlib import Path
 
-from ..config import RetrievalOptions
-from ..deepseek import DeepSeekError, JsonObject, stream_completion
+from ..config import ModelConfig, RetrievalOptions
+from ..llm import JsonObject, ModelError, stream_completion
 
 
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
@@ -44,7 +44,7 @@ def _terms_query(terms: object) -> str:
     return " AND ".join(dict.fromkeys(phrases))
 
 
-def _plan_json(query: str, question: str, tasks: dict[str, str]) -> JsonObject:
+def _plan_json(query: str, question: str, tasks: dict[str, str], model: ModelConfig) -> JsonObject:
     instructions = "\n".join(f"{name}: {task}" for name, task in tasks.items())
     messages = [
         {
@@ -60,7 +60,7 @@ def _plan_json(query: str, question: str, tasks: dict[str, str]) -> JsonObject:
         },
     ]
     parts = []
-    for choice in stream_completion(messages, [], tool_choice="none", json_output=True):
+    for choice in stream_completion(messages, [], tool_choice="none", json_output=True, model=model):
         if text := (choice.get("delta") or {}).get("content"):
             parts.append(text)
     plan = json.loads("".join(parts))
@@ -70,7 +70,12 @@ def _plan_json(query: str, question: str, tasks: dict[str, str]) -> JsonObject:
 
 
 def plan_search(
-    query: str, question: str, options: RetrievalOptions, *, use_hyde: bool
+    query: str,
+    question: str,
+    options: RetrievalOptions,
+    *,
+    use_hyde: bool,
+    model: ModelConfig = ModelConfig(),
 ) -> SearchPlan:
     tasks = {}
     if _can_rewrite(query):
@@ -90,8 +95,8 @@ def plan_search(
         return SearchPlan(query)
 
     try:
-        plan = _plan_json(query, question, tasks)
-    except (DeepSeekError, ValueError):
+        plan = _plan_json(query, question, tasks, model)
+    except (ModelError, ValueError):
         return SearchPlan(query, note="查询规划失败，已使用原始检索式。")
 
     primary = (_terms_query(plan.get("rewrite")) if "rewrite" in tasks else "") or query

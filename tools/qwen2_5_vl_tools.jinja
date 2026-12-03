@@ -1,0 +1,62 @@
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content -%}
+        {%- for item in content -%}
+            {%- if item.type == "text" -%}
+                {{- item.text -}}
+            {%- elif item.type in ("image", "image_url") -%}
+                {{- "<|vision_start|><|image_pad|><|vision_end|>" -}}
+            {%- elif item.type in ("video", "video_url") -%}
+                {{- "<|vision_start|><|video_pad|><|vision_end|>" -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- if tools or messages[0].role != "system" -%}
+    {{- "<|im_start|>system\n" -}}
+    {%- if messages[0].role == "system" -%}
+        {{- render_content(messages[0].content) -}}
+    {%- else -%}
+        {{- "你是一名乐于助人的助手。" -}}
+    {%- endif -%}
+    {%- if tools -%}
+        {{- "\n\n以下是可用工具及参数定义：\n<tools>" -}}
+        {%- for tool in tools -%}
+            {{- "\n" ~ (tool | tojson) -}}
+        {%- endfor -%}
+        {{- '\n</tools>\n如需调用工具，请按此格式输出，每个调用单独占一组标签：\n<tool_call>\n{"name":"工具名","arguments":{"参数名":"参数值"}}\n</tool_call>' -}}
+    {%- endif -%}
+    {{- "<|im_end|>\n" -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- if not (tools and loop.first and message.role == "system") -%}
+        {%- if message.role == "tool" -%}
+            {%- if loop.first or messages[loop.index0 - 1].role != "tool" -%}
+                {{- "<|im_start|>user\n" -}}
+            {%- endif -%}
+            {{- "<tool_response>\n" ~ render_content(message.content) ~ "\n</tool_response>\n" -}}
+            {%- if loop.last or messages[loop.index0 + 1].role != "tool" -%}
+                {{- "<|im_end|>\n" -}}
+            {%- endif -%}
+        {%- else -%}
+            {{- "<|im_start|>" ~ message.role ~ "\n" ~ render_content(message.content) -}}
+            {%- if message.role == "assistant" -%}
+                {%- for call in message.tool_calls | default([], true) -%}
+                    {%- set function = call.function | default(call) -%}
+                    {{- '\n<tool_call>\n{"name":' ~ (function.name | tojson) ~ ',"arguments":' -}}
+                    {%- if function.arguments is string -%}
+                        {{- function.arguments -}}
+                    {%- else -%}
+                        {{- function.arguments | tojson -}}
+                    {%- endif -%}
+                    {{- "}\n</tool_call>" -}}
+                {%- endfor -%}
+            {%- endif -%}
+            {{- "<|im_end|>\n" -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- "<|im_start|>assistant\n" -}}
+{%- endif -%}

@@ -11,11 +11,16 @@ from rich.text import Text
 from .agent import Activity
 
 
-def print_message_header(role: str) -> None:
+def print_message_header(role: str, *, context: tuple[int | None, int | None] | None = None) -> None:
     console = Console()
     background = "bright_magenta" if role == "智能体" else "bright_cyan"
     console.print()
-    console.print(Text(f" {role} ", style=f"bold black on {background}"))
+    header = Text()
+    header.append(f" {role} ", style=f"bold black on {background}")
+    if context is not None:
+        used, limit = (f"{value:,}" if value is not None else "未知" for value in context)
+        header.append(f"  上下文占用 {used} / {limit} tokens", style="dim")
+    console.print(header)
 
 
 def _print_text(chunks: Iterator[str | Activity]) -> str:
@@ -34,34 +39,33 @@ def _print_text(chunks: Iterator[str | Activity]) -> str:
 class _ReplyDisplay:
     def __init__(self) -> None:
         self.reply = StringIO()
-        self.activities: list[tuple[str, StringIO]] = []
+        self.blocks: list[tuple[str, StringIO]] = []
 
     def add(self, chunk: str | Activity) -> None:
         if isinstance(chunk, str):
             self.reply.write(chunk)
-            return
+            kind, text = "reply", chunk
+        else:
+            kind, text = chunk.kind, chunk.text
 
-        if chunk.kind != "tool" and self.activities and self.activities[-1][0] == chunk.kind:
-            self.activities[-1][1].write(chunk.text)
-            return
-
-        content = StringIO()
-        content.write(chunk.text)
-        self.activities.append((chunk.kind, content))
+        if kind == "tool" or not self.blocks or self.blocks[-1][0] != kind:
+            self.blocks.append((kind, StringIO()))
+        self.blocks[-1][1].write(text)
 
     def render(self) -> Group:
         items = []
-        for kind, activity in self.activities:
-            text = activity.getvalue()
-            if kind == "tool":
+        for kind, content in self.blocks:
+            text = content.getvalue()
+            if kind == "reply":
+                if text.strip():
+                    if items:
+                        items.append(Text())
+                    items.append(Markdown(text))
+            elif kind == "tool":
                 items.append(Text(f"调用工具 · {text}", style="dim", no_wrap=True, overflow="ellipsis"))
             elif thought := text.strip("\r\n"):
                 label = "思考" if kind == "reasoning" else "思路"
                 items.append(Text(f"{label}\n{thought}", style="dim"))
-        if reply := self.reply.getvalue():
-            if items:
-                items.append(Text())
-            items.append(Markdown(reply))
         return Group(*items)
 
 

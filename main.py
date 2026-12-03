@@ -3,15 +3,22 @@ import sys
 
 from utils.agent import stream_turn
 from utils.config import Config, ConfigError, load_config
-from utils.llm import JsonObject, ModelError
+from utils.llm import JsonObject, ModelError, context_window
 from utils.terminal import print_message_header, print_reply
 
 
 def _chat(config: Config) -> int:
     messages: list[JsonObject] = []
+    used: int | None = 0
+    limit = context_window(config.model)
+
+    def update_context_usage(tokens: int | None) -> None:
+        nonlocal used
+        used = tokens
+
     print("输入 /exit 或按 Ctrl+D 退出。")
     while True:
-        print_message_header("用户")
+        print_message_header("用户", context=(used, limit))
         try:
             prompt = input().strip()
             while not prompt:
@@ -29,6 +36,7 @@ def _chat(config: Config) -> int:
             reply = stream_turn(
                 request_messages, arxiv_enabled=config.arxiv_enabled,
                 retrieval=config.retrieval, model=config.model,
+                on_context_usage=update_context_usage,
             )
             print_reply(reply)
         except ModelError as error:
@@ -36,6 +44,8 @@ def _chat(config: Config) -> int:
             continue
 
         messages = request_messages
+        if limit is None:
+            limit = context_window(config.model)
 
 
 def main() -> int:

@@ -1,5 +1,5 @@
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Literal
 
@@ -55,6 +55,7 @@ def stream_turn(
     arxiv_enabled: bool,
     retrieval: RetrievalOptions = RetrievalOptions(),
     model: ModelConfig = ModelConfig(),
+    on_context_usage: Callable[[int | None], None] | None = None,
 ) -> Iterator[str | Activity]:
     """流式输出回答和活动，成功结束后保存完整的对话与工具消息。"""
     history = messages.copy()
@@ -72,11 +73,18 @@ def stream_turn(
         reasoning_field = "reasoning_content" if model.name == DEEPSEEK_MODEL else None
         calls: dict[int, JsonObject] = {}
         finish_reason = None
+        context_tokens = None
 
         choices = stream_completion(
-            history, tools, tool_choice="auto" if can_search else "none", model=model
+            history, tools, tool_choice="auto" if can_search else "none", model=model,
+            include_usage=on_context_usage is not None,
         )
         for choice in choices:
+            if "usage" in choice:
+                total = choice["usage"].get("total_tokens")
+                if type(total) is int and total >= 0:
+                    context_tokens = total
+                continue
             delta = choice.get("delta") or {}
             if reasoning := delta.get("reasoning_content") or delta.get("reasoning"):
                 reasoning_field = reasoning_field or (
@@ -103,6 +111,8 @@ def stream_turn(
             assistant[reasoning_field] = "".join(reasoning_parts)
         if not calls and finish_reason != "tool_calls":
             messages[:] = [*history, assistant]
+            if on_context_usage is not None:
+                on_context_usage(context_tokens)
             return
 
         tool_calls = [calls[index] for index in sorted(calls)]

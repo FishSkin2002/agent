@@ -12,11 +12,35 @@ from .reasoning import SUMMARY_INSTRUCTION, SummaryStream
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
+DEEPSEEK_CONTEXT_WINDOW = 1_048_576
 JsonObject = dict[str, Any]
 
 
 class ModelError(Exception):
     """模型配置、连接或响应错误。"""
+
+
+def context_window(model: ModelConfig) -> int | None:
+    if model.name == DEEPSEEK_MODEL:
+        return DEEPSEEK_CONTEXT_WINDOW
+
+    try:
+        with urlopen(f"{model.local_url}/models", timeout=2) as response:
+            payload = json.load(response)
+    except HTTPError as error:
+        error.close()
+        return None
+    except (OSError, HTTPException, ValueError):
+        return None
+
+    models = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(models, list):
+        for entry in models:
+            if isinstance(entry, dict) and entry.get("id") == model.name:
+                limit = entry.get("max_model_len")
+                if type(limit) is int and limit > 0:
+                    return limit
+    return None
 
 
 def _load_api_key() -> str:
@@ -47,8 +71,10 @@ def stream_completion(
     *,
     tool_choice: str,
     json_output: bool = False,
+    include_usage: bool = False,
     model: ModelConfig = ModelConfig(),
 ) -> Iterator[JsonObject]:
+    """流式输出选项，并在请求用量时额外输出包含 usage 的事件。"""
     is_deepseek = model.name == DEEPSEEK_MODEL
     backend = "DeepSeek" if is_deepseek else f"本地模型 {model.name}"
     endpoint = DEEPSEEK_URL if is_deepseek else f"{model.local_url}/chat/completions"
@@ -64,6 +90,8 @@ def stream_completion(
             messages = [system_message, *messages]
 
     payload: JsonObject = {"model": model.name, "messages": messages, "stream": True}
+    if include_usage:
+        payload["stream_options"] = {"include_usage": True}
     if is_deepseek:
         payload["thinking"] = {"type": "enabled"}
     if tools:
@@ -110,6 +138,8 @@ def stream_completion(
                             **delta, "content": answer, "analysis_summary": thought,
                         }}
                     yield choice
+                if include_usage and isinstance(usage := chunk.get("usage"), dict):
+                    yield {"usage": usage}
     except HTTPError as error:
         error.close()
         if not is_deepseek and error.code == 404:

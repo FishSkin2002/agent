@@ -7,7 +7,7 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from .config import DEEPSEEK_MODEL, QWEN_INSTRUCT_MODELS, QWEN_THINKING_MODEL, ModelConfig
+from .config import DEEPSEEK_MODEL, QWEN_INSTRUCT_MODELS, QWEN_THINKING_MODELS, ModelConfig
 from .reasoning import SUMMARY_INSTRUCTION, SummaryStream
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -69,7 +69,7 @@ def stream_completion(
     if tools:
         payload.update(tools=tools, tool_choice=tool_choice)
     if json_output:
-        native_thinking = is_deepseek or model.name == QWEN_THINKING_MODEL
+        native_thinking = is_deepseek or model.name in QWEN_THINKING_MODELS
         payload.update(response_format={"type": "json_object"}, max_tokens=2048 if native_thinking else 700)
         if is_deepseek:
             payload["reasoning_effort"] = "low"

@@ -119,7 +119,9 @@ def _embedding_model():
     try:
         from fastembed import TextEmbedding
     except ImportError as error:
-        raise EmbeddingError("HyDE 需要安装 requirements-hyde.txt 中的 FastEmbed。") from error
+        raise EmbeddingError(
+            "HyDE 需要 FastEmbed，请运行 python -m pip install -r requirements.txt。"
+        ) from error
     return TextEmbedding(
         model_name=EMBEDDING_MODEL,
         cache_dir=str(EMBEDDING_CACHE_DIR),

@@ -8,4 +8,4 @@ tools:
 retrieval:
   rewrite: true  # 将问题改写为精炼的英文检索词
   expand: true   # 补充同义词、缩写和相关术语
-  hyde: false    # 安装 requirements-hyde.txt 后可开启本地语义重排
+  hyde: false    # 开启本地语义重排。首次加载嵌入模型时按需下载权重

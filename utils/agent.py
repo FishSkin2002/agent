@@ -1,11 +1,11 @@
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from typing import Literal
 
 from .config import DEEPSEEK_MODEL, ModelConfig, RetrievalOptions
 from .llm import JsonObject, ModelError, merge_tool_call, stream_completion
-from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, retrieve_arxiv
+from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, iter_arxiv_search
 
 
 MAX_SEARCHES_PER_TURN = 3
@@ -13,18 +13,22 @@ MAX_SEARCHES_PER_TURN = 3
 
 @dataclass(frozen=True)
 class Activity:
-    kind: Literal["reasoning", "summary", "tool"]
+    kind: Literal["reasoning", "summary", "tool", "query"]
     text: str
 
 
-def _run_search(function: JsonObject, options: RetrievalOptions) -> JsonObject:
+def _stream_search(function: JsonObject, options: RetrievalOptions) -> Generator[Activity, None, JsonObject]:
     if function["name"] != SEARCH_ARXIV:
         return {"error": "未知的检索工具。"}
     try:
         arguments = json.loads(function["arguments"])
         if not isinstance(arguments, dict):
             raise ValueError("检索参数必须是 JSON 对象。")
-        return retrieve_arxiv(**arguments, options=options)
+        search = iter_arxiv_search(**arguments, options=options)
+        while True:
+            yield Activity("query", next(search))
+    except StopIteration as completed:
+        return completed.value
     except json.JSONDecodeError:
         return {"error": "检索参数不是有效的 JSON。"}
     except TypeError:
@@ -110,7 +114,7 @@ def stream_turn(
                 function = call["function"]
                 if function["name"] == SEARCH_ARXIV:
                     yield Activity("tool", f"{SEARCH_ARXIV}（arXiv 论文检索）")
-                result = _run_search(function, retrieval)
+                result = yield from _stream_search(function, retrieval)
             else:
                 result = {"error": "本轮已达到 arXiv 检索次数上限。"}
             history.append({

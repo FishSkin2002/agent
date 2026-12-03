@@ -1,3 +1,4 @@
+import re
 import sys
 from collections.abc import Iterator
 from io import StringIO
@@ -9,6 +10,28 @@ from rich.segment import SegmentLines
 from rich.text import Text
 
 from .agent import Activity
+
+
+ARXIV_FIELD_LABELS = {
+    "all": "全部",
+    "cat": "学科",
+    "ti": "标题",
+    "au": "作者",
+    "abs": "摘要",
+    "co": "备注",
+    "jr": "期刊出处",
+    "rn": "报告编号",
+    "id": "论文编号",
+    "submitteddate": "提交日期",
+}
+ARXIV_OPERATOR_LABELS = {"AND": "    ", "OR": " 或 ", "ANDNOT": " 排除 "}
+ARXIV_QUERY_TOKEN = re.compile(
+    r'"(?:\\.|[^"\\])*"'
+    r'|\b(?P<field>[a-z]+)\s*:'
+    r'|(?:\s+|(?<=\)))(?P<operator>ANDNOT|AND|OR)(?=[\s(])\s*'
+    r'|(?P<grouping>\(\s*|\s*\))',
+    re.IGNORECASE,
+)
 
 
 def print_message_header(role: str, *, context: tuple[int | None, int | None] | None = None) -> None:
@@ -25,15 +48,35 @@ def print_message_header(role: str, *, context: tuple[int | None, int | None] | 
 
 def _print_text(chunks: Iterator[str | Activity]) -> str:
     parts = []
+    diagnostics = Console(stderr=True)
     try:
         for chunk in chunks:
             if isinstance(chunk, str):
                 print(chunk, end="", flush=True)
                 parts.append(chunk)
+            elif chunk.kind == "query":
+                diagnostics.print(_query_text(chunk.text))
     finally:
         if parts:
             print(flush=True)
     return "".join(parts)
+
+
+def _localize_query_token(token: re.Match[str]) -> str:
+    field = token["field"]
+    if field and (label := ARXIV_FIELD_LABELS.get(field.lower())):
+        return f"{label}："
+    if operator := token["operator"]:
+        return ARXIV_OPERATOR_LABELS[operator.upper()]
+    if token["grouping"]:
+        return ""
+    return token[0]
+
+
+def _query_text(query: str) -> Text:
+    localized = ARXIV_QUERY_TOKEN.sub(_localize_query_token, query)
+    printable = "".join(char if char.isprintable() else repr(char)[1:-1] for char in localized)
+    return Text(f"检索式 · {printable}", style="dim")
 
 
 class _ReplyDisplay:
@@ -48,7 +91,7 @@ class _ReplyDisplay:
         else:
             kind, text = chunk.kind, chunk.text
 
-        if kind == "tool" or not self.blocks or self.blocks[-1][0] != kind:
+        if kind in {"tool", "query"} or not self.blocks or self.blocks[-1][0] != kind:
             self.blocks.append((kind, StringIO()))
         self.blocks[-1][1].write(text)
 
@@ -63,6 +106,8 @@ class _ReplyDisplay:
                     items.append(Markdown(text))
             elif kind == "tool":
                 items.append(Text(f"调用工具 · {text}", style="dim", no_wrap=True, overflow="ellipsis"))
+            elif kind == "query":
+                items.append(_query_text(text))
             elif thought := text.strip("\r\n"):
                 label = "思考" if kind == "reasoning" else "思路"
                 items.append(Text(f"{label}\n{thought}", style="dim"))
@@ -94,9 +139,11 @@ def print_reply(chunks: Iterator[str | Activity]) -> str:
             transient=True,
             redirect_stdout=False,
             redirect_stderr=False,
-        ):
+        ) as live:
             for chunk in chunks:
                 display.add(chunk)
+                if isinstance(chunk, Activity) and chunk.kind == "query":
+                    live.refresh()
     finally:
         console.print(display.render())
 

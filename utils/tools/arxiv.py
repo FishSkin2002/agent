@@ -1,4 +1,5 @@
 import time
+from collections.abc import Generator
 from copy import deepcopy
 from http.client import HTTPException
 from threading import Lock
@@ -207,8 +208,7 @@ def _query_arxiv(query: str, count: int, sort_by: str) -> list[Paper]:
 def search_arxiv(
     query: str, max_results: int = MAX_RESULTS, sort_by: str = "relevance", filters: str = ""
 ) -> list[Paper]:
-    _validate_search(query, max_results, sort_by, filters)
-    return _query_arxiv(_with_filters(query.strip(), filters.strip()), max_results, sort_by)
+    return retrieve_arxiv(query, max_results, sort_by, filters, options=RetrievalOptions())["papers"]
 
 
 def retrieve_arxiv(
@@ -220,22 +220,46 @@ def retrieve_arxiv(
     options: RetrievalOptions,
     preparation: JsonObject | None = None,
 ) -> JsonObject:
-    if not (options.rewrite or options.expand or options.hyde):
-        return {"papers": search_arxiv(query, max_results, sort_by, filters)}
+    search = iter_arxiv_search(query, max_results, sort_by, filters, options=options, preparation=preparation)
+    try:
+        while True:
+            next(search)
+    except StopIteration as completed:
+        return completed.value
 
+
+def _request_papers(query: str, count: int, sort_by: str) -> Generator[str, None, list[Paper]]:
+    yield query
+    return _query_arxiv(query, count, sort_by)
+
+
+def iter_arxiv_search(
+    query: str,
+    max_results: int = MAX_RESULTS,
+    sort_by: str = "relevance",
+    filters: str = "",
+    *,
+    options: RetrievalOptions,
+    preparation: JsonObject | None = None,
+) -> Generator[str, None, JsonObject]:
+    """Yield each outgoing arXiv query before issuing its request."""
     _validate_search(query, max_results, sort_by, filters)
+    query, filters = query.strip(), filters.strip()
+    if not (options.rewrite or options.expand or options.hyde):
+        papers = yield from _request_papers(_with_filters(query, filters), max_results, sort_by)
+        return {"papers": papers}
+
     if preparation is not None and not isinstance(preparation, dict):
         raise ValueError("preparation 必须是 JSON 对象。")
-    query, filters = query.strip(), filters.strip()
     use_hyde = options.hyde and sort_by == "relevance"
     plan = build_search_plan(
         query, preparation or {}, options, use_hyde=use_hyde,
     )
     count = HYDE_CANDIDATES if use_hyde else max_results
-    papers = _query_arxiv(_with_filters(plan.query, filters), count, sort_by)
+    papers = yield from _request_papers(_with_filters(plan.query, filters), count, sort_by)
     steps = list(plan.query_steps)
     if not papers and plan.query != query:
-        papers = _query_arxiv(_with_filters(query, filters), count, sort_by)
+        papers = yield from _request_papers(_with_filters(query, filters), count, sort_by)
         steps.clear()
 
     notes = []

@@ -172,10 +172,27 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(result["retrieval_steps"], [])
         self.assertIn("按 arXiv 检索顺序返回", result["notes"][0])
 
-    def test_preparation_reaches_search_tool(self):
-        arguments = {"query": "all:retrieval", "preparation": {"rewrite": ["dense retrieval"]}}
+    def test_tool_reports_each_query_before_sending_it(self):
+        arguments = {
+            "query": "all:retrieval",
+            "filters": "cat:cs.IR",
+            "preparation": {"rewrite": ["dense retrieval"], "expand": [["document embeddings"]]},
+        }
         function = {"name": "search_arxiv", "arguments": json.dumps(arguments)}
-        with patch.object(arxiv, "_query_arxiv", return_value=[{"title": "Found"}]) as fetch:
-            result = agent._run_search(function, RetrievalOptions(rewrite=True))
-            fetch.assert_called_once_with('all:"dense retrieval"', arxiv.MAX_RESULTS, "relevance")
-        self.assertEqual(result["retrieval_steps"], ["rewrite"])
+        paper = {"title": "Found"}
+        with patch.object(arxiv, "_query_arxiv", side_effect=[[], [paper]]) as fetch:
+            search = agent._stream_search(function, RetrievalOptions(rewrite=True, expand=True))
+            first = next(search)
+            self.assertEqual(first, agent.Activity(
+                "query", '((all:"dense retrieval") OR (all:"document embeddings")) AND (cat:cs.IR)',
+            ))
+            fetch.assert_not_called()
+
+            fallback = next(search)
+            self.assertEqual(fallback, agent.Activity("query", "(all:retrieval) AND (cat:cs.IR)"))
+            fetch.assert_called_once_with(first.text, arxiv.MAX_RESULTS, "relevance")
+
+            with self.assertRaises(StopIteration) as completed:
+                next(search)
+            self.assertEqual(fetch.call_args.args, (fallback.text, arxiv.MAX_RESULTS, "relevance"))
+        self.assertEqual(completed.exception.value, {"papers": [paper], "retrieval_steps": []})

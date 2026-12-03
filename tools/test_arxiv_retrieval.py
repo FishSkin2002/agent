@@ -37,7 +37,7 @@ class RetrievalTests(unittest.TestCase):
                 if expand:
                     expected.append("expand")
                 if hyde:
-                    expected.extend(("hypothetical_abstract", "hypothetical_terms"))
+                    expected.append("hypothetical_abstract")
 
                 if expected:
                     self.assertCountEqual(arguments["preparation"]["properties"], expected)
@@ -54,16 +54,13 @@ class RetrievalTests(unittest.TestCase):
         }
         paper = {"title": "Found"}
         cases = (
-            (RetrievalOptions(), query, [], 5),
-            (RetrievalOptions(rewrite=True), 'all:"academic search"', ["rewrite"], 5),
+            (RetrievalOptions(), query, [], arxiv.MAX_RESULTS),
+            (RetrievalOptions(rewrite=True), 'all:"academic search"', ["rewrite"], arxiv.MAX_RESULTS),
             (
                 RetrievalOptions(expand=True), f'({query}) OR (all:"scholarly information retrieval")',
-                ["expand"], 5,
+                ["expand"], arxiv.MAX_RESULTS,
             ),
-            (
-                RetrievalOptions(hyde=True), f'({query}) OR (abs:"document search")',
-                ["hypothetical_terms"], arxiv.HYDE_CANDIDATES,
-            ),
+            (RetrievalOptions(hyde=True), query, [], arxiv.HYDE_CANDIDATES),
         )
         for options, expected_query, expected_steps, count in cases:
             with self.subTest(options=options), patch.object(
@@ -94,7 +91,7 @@ class RetrievalTests(unittest.TestCase):
         exact = 'all:"paper search" AND au:Vaswani ANDNOT cat:cs.CV'
         with patch.object(arxiv, "_query_arxiv", return_value=[]) as fetch:
             result = arxiv.retrieve_arxiv(exact, options=options, preparation=preparation)
-            fetch.assert_called_once_with(exact, 5, "relevance")
+            fetch.assert_called_once_with(exact, arxiv.MAX_RESULTS, "relevance")
         self.assertEqual(result["retrieval_steps"], [])
 
     def test_hyde_reranks_real_papers_and_retains_chronological_sort(self):
@@ -105,7 +102,7 @@ class RetrievalTests(unittest.TestCase):
             {"title": "Retrieval", "abstract": "Dense search.", "url": "https://arxiv.org/abs/2"},
         ]
         options = RetrievalOptions(hyde=True)
-        preparation = {"hypothetical_abstract": hypothetical, "hypothetical_terms": ["dense retrieval"]}
+        preparation = {"hypothetical_abstract": hypothetical}
         with patch.object(arxiv, "_query_arxiv", return_value=papers) as fetch, patch.object(
             retrieval, "_embedding_model",
         ) as model:
@@ -113,11 +110,9 @@ class RetrievalTests(unittest.TestCase):
             result = arxiv.retrieve_arxiv(
                 query, max_results=1, options=options, preparation=preparation,
             )
-            fetch.assert_called_once_with(
-                f'({query}) OR (abs:"dense retrieval")', arxiv.HYDE_CANDIDATES, "relevance",
-            )
+            fetch.assert_called_once_with(query, arxiv.HYDE_CANDIDATES, "relevance")
             self.assertEqual(result, {
-                "papers": [papers[1]], "retrieval_steps": ["hypothetical_terms", "bge_rerank"],
+                "papers": [papers[1]], "retrieval_steps": ["bge_rerank"],
             })
             self.assertNotIn(hypothetical, json.dumps(result))
             model.return_value.embed.assert_called_once_with([
@@ -137,9 +132,32 @@ class RetrievalTests(unittest.TestCase):
             fetch.reset_mock()
             fetch.return_value = papers
             result = arxiv.retrieve_arxiv(query, max_results=1, options=options)
-            fetch.assert_called_once_with(query, 1, "relevance")
+            fetch.assert_called_once_with(query, arxiv.HYDE_CANDIDATES, "relevance")
             self.assertEqual(result, {"papers": papers[:1], "retrieval_steps": []})
             model.assert_not_called()
+
+    def test_default_top_ten_is_selected_after_reranking_the_candidate_pool(self):
+        options = RetrievalOptions(rewrite=True, expand=True, hyde=True)
+        preparation = {"rewrite": ["dense retrieval"], "expand": [["document embeddings"]]}
+        papers = [{"title": f"Paper {index}", "abstract": f"Abstract {index}"} for index in range(12)]
+        expected_query = '(all:"dense retrieval") OR (all:"document embeddings")'
+        with patch.object(arxiv, "_query_arxiv", return_value=papers) as fetch, patch.object(
+            arxiv, "rank_passages", return_value=list(reversed(range(len(papers)))),
+        ) as rank:
+            lexical = arxiv.retrieve_arxiv("all:search", options=options, preparation=preparation)
+            fetch.assert_called_once_with(expected_query, arxiv.HYDE_CANDIDATES, "relevance")
+            self.assertEqual(lexical["papers"], papers[:10])
+            rank.assert_not_called()
+
+            fetch.reset_mock()
+            preparation["hypothetical_abstract"] = "Dense retrieval for scholarly documents."
+            ranked = arxiv.retrieve_arxiv("all:search", options=options, preparation=preparation)
+            fetch.assert_called_once_with(expected_query, arxiv.HYDE_CANDIDATES, "relevance")
+            rank.assert_called_once_with(preparation["hypothetical_abstract"], [
+                f"{paper['title']}\n{paper['abstract']}" for paper in papers
+            ])
+            self.assertEqual(ranked["papers"], list(reversed(papers))[:10])
+            self.assertEqual(ranked["retrieval_steps"], ["rewrite", "expand", "bge_rerank"])
 
     def test_embedding_failure_keeps_lexical_results(self):
         papers = [{"title": "First", "abstract": "Alpha"}, {"title": "Second", "abstract": "Beta"}]
@@ -159,5 +177,5 @@ class RetrievalTests(unittest.TestCase):
         function = {"name": "search_arxiv", "arguments": json.dumps(arguments)}
         with patch.object(arxiv, "_query_arxiv", return_value=[{"title": "Found"}]) as fetch:
             result = agent._run_search(function, RetrievalOptions(rewrite=True))
-            fetch.assert_called_once_with('all:"dense retrieval"', 5, "relevance")
+            fetch.assert_called_once_with('all:"dense retrieval"', arxiv.MAX_RESULTS, "relevance")
         self.assertEqual(result["retrieval_steps"], ["rewrite"])

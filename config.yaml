@@ -1,4 +1,4 @@
-# 可选 deepseek-flash、Qwen2.5-VL-3B-Instruct、Qwen3-VL-4B-Instruct、Qwen3-VL-4B-Thinking。
+# 8 GiB 显存的本地部署优先使用 Qwen3-VL-2B-Thinking 或 Qwen3-VL-2B-Instruct。
 model: deepseek-flash
 local_model_url: http://127.0.0.1:8000/v1  # 本地 Qwen 的兼容 API，启动方式见 docs/local-qwen.md
 

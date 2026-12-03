@@ -7,9 +7,13 @@ import yaml
 
 CONFIG_FILE = Path(__file__).resolve().parents[1] / "config.yaml"
 DEEPSEEK_MODEL = "deepseek-flash"
-QWEN_INSTRUCT_MODELS = ("Qwen2.5-VL-3B-Instruct", "Qwen3-VL-4B-Instruct")
-QWEN_THINKING_MODEL = "Qwen3-VL-4B-Thinking"
-CHAT_MODELS = (DEEPSEEK_MODEL, *QWEN_INSTRUCT_MODELS, QWEN_THINKING_MODEL)
+QWEN_INSTRUCT_MODELS = (
+    "Qwen3-VL-2B-Instruct",
+    "Qwen2.5-VL-3B-Instruct",
+    "Qwen3-VL-4B-Instruct",
+)
+QWEN_THINKING_MODELS = ("Qwen3-VL-2B-Thinking", "Qwen3-VL-4B-Thinking")
+CHAT_MODELS = (DEEPSEEK_MODEL, *QWEN_INSTRUCT_MODELS, *QWEN_THINKING_MODELS)
 DEFAULT_LOCAL_URL = "http://127.0.0.1:8000/v1"
 
 

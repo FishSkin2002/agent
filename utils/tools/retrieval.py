@@ -75,11 +75,6 @@ def build_search_plan(
         if len(variants) > 1:
             steps.append("expand")
 
-    abstract_query = _terms_query(preparation.get("hypothetical_terms"), "abs", format_phrase) if abstract else ""
-    if abstract_query and abstract_query not in variants:
-        variants.append(abstract_query)
-        steps.append("hypothetical_terms")
-
     search_query = " OR ".join(f"({variant})" for variant in variants) if len(variants) > 1 else variants[0]
     return SearchPlan(search_query, abstract, tuple(steps))
 

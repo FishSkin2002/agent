@@ -41,7 +41,7 @@ def _load_api_key() -> str:
 
 
 def stream_completion(
-    messages: list[JsonObject], tools: list[JsonObject], *, tool_choice: str
+    messages: list[JsonObject], tools: list[JsonObject], *, tool_choice: str, json_output: bool = False
 ) -> Iterator[JsonObject]:
     payload = {
         "model": MODEL,
@@ -51,6 +51,8 @@ def stream_completion(
     }
     if tools:
         payload.update(tools=tools, tool_choice=tool_choice)
+    if json_output:
+        payload.update(response_format={"type": "json_object"}, max_tokens=700)
 
     request = Request(
         CHAT_COMPLETIONS_URL,

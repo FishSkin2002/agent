@@ -1,8 +1,9 @@
 import json
 from collections.abc import Iterator
 
+from .config import RetrievalOptions
 from .deepseek import DeepSeekError, JsonObject, stream_completion
-from .tools.arxiv import ARXIV_TOOL, SEARCH_ARXIV, ArxivSearchError, search_arxiv
+from .tools.arxiv import ARXIV_TOOL, SEARCH_ARXIV, ArxivSearchError, retrieve_arxiv
 
 
 MAX_SEARCHES_PER_TURN = 3
@@ -22,26 +23,34 @@ def _merge_tool_call(calls: dict[int, JsonObject], fragment: JsonObject) -> None
             call["function"][key] += value
 
 
-def _run_search(function: JsonObject) -> JsonObject:
+def _run_search(function: JsonObject, question: str, options: RetrievalOptions) -> JsonObject:
     if function["name"] != SEARCH_ARXIV:
         return {"error": "未知的检索工具。"}
     try:
         arguments = json.loads(function["arguments"])
         if not isinstance(arguments, dict):
             raise ValueError("检索参数必须是 JSON 对象。")
-        return {"papers": search_arxiv(**arguments)}
+        return retrieve_arxiv(**arguments, question=question, options=options)
     except json.JSONDecodeError:
         return {"error": "检索参数不是有效的 JSON。"}
     except TypeError:
-        return {"error": "请提供 query，可选参数为 max_results 和 sort_by。"}
+        return {"error": "请提供 query，可选参数为 max_results、sort_by 和 filters。"}
     except (ArxivSearchError, ValueError) as error:
         return {"error": str(error)}
 
 
-def stream_turn(messages: list[JsonObject], *, arxiv_enabled: bool) -> Iterator[str]:
+def stream_turn(
+    messages: list[JsonObject],
+    *,
+    arxiv_enabled: bool,
+    retrieval: RetrievalOptions = RetrievalOptions(),
+) -> Iterator[str]:
     """流式输出当前回答，成功结束后保存完整的对话和工具消息。"""
     history = messages.copy()
     tools = [ARXIV_TOOL] if arxiv_enabled else []
+    question = next(
+        (message["content"] for message in reversed(messages) if message["role"] == "user"), ""
+    )
     searches_left = MAX_SEARCHES_PER_TURN
     has_text = False
 
@@ -81,7 +90,7 @@ def stream_turn(messages: list[JsonObject], *, arxiv_enabled: bool) -> Iterator[
         for call in tool_calls:
             if searches_left:
                 searches_left -= 1
-                result = _run_search(call["function"])
+                result = _run_search(call["function"], question, retrieval)
             else:
                 result = {"error": "本轮已达到 arXiv 检索次数上限。"}
             history.append({

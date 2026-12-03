@@ -62,4 +62,4 @@ model: Qwen3-VL-2B-Thinking
 local_model_url: http://127.0.0.1:8000/v1
 ```
 
-运行 `python main.py` 后，对话与检索规划都会调用该模型。将 `model` 改回 `deepseek-flash` 即可切回 DeepSeek。
+运行 `python main.py` 后，所选模型会在对话请求中按已开启的检索选项准备 arXiv 工具参数。将 `model` 改回 `deepseek-flash` 即可切回 DeepSeek。

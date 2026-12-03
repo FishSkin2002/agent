@@ -7,7 +7,7 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from .config import DEEPSEEK_MODEL, QWEN_INSTRUCT_MODELS, QWEN_THINKING_MODELS, ModelConfig
+from .config import DEEPSEEK_MODEL, QWEN_INSTRUCT_MODELS, ModelConfig
 from .reasoning import SUMMARY_INSTRUCTION, SummaryStream
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -70,7 +70,6 @@ def stream_completion(
     tools: list[JsonObject],
     *,
     tool_choice: str,
-    json_output: bool = False,
     include_usage: bool = False,
     model: ModelConfig = ModelConfig(),
 ) -> Iterator[JsonObject]:
@@ -80,7 +79,7 @@ def stream_completion(
     endpoint = DEEPSEEK_URL if is_deepseek else f"{model.local_url}/chat/completions"
 
     summary = None
-    if model.name in QWEN_INSTRUCT_MODELS and not json_output:
+    if model.name in QWEN_INSTRUCT_MODELS:
         summary = SummaryStream()
         system_message = {"role": "system", "content": SUMMARY_INSTRUCTION}
         if messages and messages[0]["role"] == "system":
@@ -96,11 +95,6 @@ def stream_completion(
         payload["thinking"] = {"type": "enabled"}
     if tools:
         payload.update(tools=tools, tool_choice=tool_choice)
-    if json_output:
-        native_thinking = is_deepseek or model.name in QWEN_THINKING_MODELS
-        payload.update(response_format={"type": "json_object"}, max_tokens=2048 if native_thinking else 700)
-        if is_deepseek:
-            payload["reasoning_effort"] = "low"
 
     request = Request(
         endpoint,

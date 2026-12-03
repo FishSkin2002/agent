@@ -1,4 +1,5 @@
 import time
+from copy import deepcopy
 from http.client import HTTPException
 from threading import Lock
 from urllib.error import HTTPError
@@ -6,9 +7,9 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
-from ..config import ModelConfig, RetrievalOptions
+from ..config import RetrievalOptions
 from ..llm import JsonObject
-from .retrieval import EmbeddingError, plan_search, rank_passages
+from .retrieval import EmbeddingError, build_search_plan, rank_passages
 
 
 API_URL = "https://export.arxiv.org/api/query"
@@ -67,6 +68,58 @@ ARXIV_TOOL = {
         },
     },
 }
+
+
+def arxiv_tool(options: RetrievalOptions) -> JsonObject:
+    """Expose the enabled retrieval instructions before the model prepares a tool call."""
+    properties = {}
+    terms = {
+        "type": "array", "minItems": 1, "maxItems": 4,
+        "items": {"type": "string", "maxLength": 80},
+    }
+    if options.rewrite:
+        properties["rewrite"] = {
+            **terms,
+            "description": "把研究主题改写为 1 到 4 个精炼的英文关键词或短语。",
+        }
+    if options.expand:
+        properties["expand"] = {
+            "type": "array",
+            "maxItems": 3,
+            "items": terms,
+            "description": "补充最多三组英文替代表述，使用同义词、缩写或领域术语，每组保留主题的核心概念。",
+        }
+    if options.hyde:
+        properties["hypothetical_abstract"] = {
+            "type": "string",
+            "maxLength": 1500,
+            "description": (
+                "仅在主题明确、语义表述较模糊且按相关性排序时，生成不超过 120 个英文词的假设论文摘要。"
+                "省略作者、引文、链接、实验数值和事实性结论。"
+                "召回至少两篇候选时，工具会尝试用本地 BGE 按与假设摘要的相似度重排。"
+            ),
+        }
+        properties["hypothetical_terms"] = {
+            **terms,
+            "description": "生成假设摘要时，从中提取贴合原主题的英文短语，用于检索真实论文的摘要。",
+        }
+    if not properties:
+        return ARXIV_TOOL
+
+    tool = deepcopy(ARXIV_TOOL)
+    function = tool["function"]
+    function["description"] += (
+        "在生成工具调用参数前，按 preparation 中提供的字段说明准备检索。"
+        "保留基础检索式 query。缺少可检索的主题时，先询问用户。"
+        "retrieval_steps 列出本次结果实际采用的检索步骤。"
+    )
+    function["parameters"]["properties"]["preparation"] = {
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": False,
+    }
+    return tool
+
 
 _request_lock = Lock()
 _next_request_at = 0.0
@@ -164,23 +217,27 @@ def retrieve_arxiv(
     sort_by: str = "relevance",
     filters: str = "",
     *,
-    question: str,
     options: RetrievalOptions,
-    model: ModelConfig = ModelConfig(),
+    preparation: JsonObject | None = None,
 ) -> JsonObject:
-    use_hyde = options.hyde and sort_by == "relevance"
-    if not (options.rewrite or options.expand or use_hyde):
+    if not (options.rewrite or options.expand or options.hyde):
         return {"papers": search_arxiv(query, max_results, sort_by, filters)}
 
     _validate_search(query, max_results, sort_by, filters)
+    if preparation is not None and not isinstance(preparation, dict):
+        raise ValueError("preparation 必须是 JSON 对象。")
     query, filters = query.strip(), filters.strip()
-    plan = plan_search(query, question, options, use_hyde=use_hyde, model=model)
+    plan = build_search_plan(
+        query, preparation or {}, options, use_hyde=options.hyde and sort_by == "relevance",
+    )
     count = HYDE_CANDIDATES if plan.hypothetical_abstract else max_results
     papers = _query_arxiv(_with_filters(plan.query, filters), count, sort_by)
+    steps = list(plan.query_steps)
     if not papers and plan.query != query:
         papers = _query_arxiv(_with_filters(query, filters), count, sort_by)
+        steps.clear()
 
-    notes = [plan.note] if plan.note else []
+    notes = []
     if plan.hypothetical_abstract and len(papers) > 1:
         passages = [f"{paper['title']}\n{paper['abstract']}" for paper in papers]
         try:
@@ -189,8 +246,9 @@ def retrieve_arxiv(
             notes.append(f"{error} 已按 arXiv 检索顺序返回。")
         else:
             papers = [papers[index] for index in order]
+            steps.append("bge_rerank")
 
-    result: JsonObject = {"papers": papers[:max_results]}
+    result: JsonObject = {"papers": papers[:max_results], "retrieval_steps": steps}
     if notes:
         result["notes"] = notes
     return result

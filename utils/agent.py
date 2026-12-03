@@ -1,0 +1,91 @@
+import json
+from collections.abc import Iterator
+
+from .deepseek import DeepSeekError, JsonObject, stream_completion
+from .tools.arxiv import ARXIV_TOOL, SEARCH_ARXIV, ArxivSearchError, search_arxiv
+
+
+MAX_SEARCHES_PER_TURN = 3
+
+
+def _merge_tool_call(calls: dict[int, JsonObject], fragment: JsonObject) -> None:
+    call = calls.setdefault(fragment["index"], {
+        "id": "",
+        "type": "function",
+        "function": {"name": "", "arguments": ""},
+    })
+    if fragment.get("id"):
+        call["id"] = fragment["id"]
+
+    for key, value in (fragment.get("function") or {}).items():
+        if key in ("name", "arguments") and value:
+            call["function"][key] += value
+
+
+def _run_search(function: JsonObject) -> JsonObject:
+    if function["name"] != SEARCH_ARXIV:
+        return {"error": "未知的检索工具。"}
+    try:
+        arguments = json.loads(function["arguments"])
+        if not isinstance(arguments, dict):
+            raise ValueError("检索参数必须是 JSON 对象。")
+        return {"papers": search_arxiv(**arguments)}
+    except json.JSONDecodeError:
+        return {"error": "检索参数不是有效的 JSON。"}
+    except TypeError:
+        return {"error": "请提供 query，可选参数为 max_results 和 sort_by。"}
+    except (ArxivSearchError, ValueError) as error:
+        return {"error": str(error)}
+
+
+def stream_turn(messages: list[JsonObject], *, arxiv_enabled: bool) -> Iterator[str]:
+    """流式输出当前回答，成功结束后保存完整的对话和工具消息。"""
+    history = messages.copy()
+    tools = [ARXIV_TOOL] if arxiv_enabled else []
+    searches_left = MAX_SEARCHES_PER_TURN
+    has_text = False
+
+    while True:
+        can_search = arxiv_enabled and searches_left > 0
+        parts = []
+        calls: dict[int, JsonObject] = {}
+        finish_reason = None
+
+        for choice in stream_completion(history, tools, tool_choice="auto" if can_search else "none"):
+            delta = choice.get("delta") or {}
+            if text := delta.get("content"):
+                if not parts and has_text:
+                    yield "\n\n"
+                parts.append(text)
+                has_text = True
+                yield text
+
+            for fragment in delta.get("tool_calls") or ():
+                _merge_tool_call(calls, fragment)
+            if choice.get("finish_reason"):
+                finish_reason = choice["finish_reason"]
+
+        assistant: JsonObject = {"role": "assistant", "content": "".join(parts)}
+        if not calls and finish_reason != "tool_calls":
+            messages[:] = [*history, assistant]
+            return
+
+        tool_calls = [calls[index] for index in sorted(calls)]
+        if not can_search or finish_reason != "tool_calls" or not tool_calls:
+            raise DeepSeekError("DeepSeek 返回了意外或未完成的工具调用。")
+        if any(not call["id"] or not call["function"]["name"] for call in tool_calls):
+            raise DeepSeekError("DeepSeek 返回的工具调用缺少标识或名称。")
+
+        assistant["tool_calls"] = tool_calls
+        history.append(assistant)
+        for call in tool_calls:
+            if searches_left:
+                searches_left -= 1
+                result = _run_search(call["function"])
+            else:
+                result = {"error": "本轮已达到 arXiv 检索次数上限。"}
+            history.append({
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": json.dumps(result, ensure_ascii=False),
+            })

@@ -3,6 +3,7 @@ import os
 from collections.abc import Iterator
 from http.client import HTTPException
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -10,6 +11,7 @@ from urllib.request import Request, urlopen
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 CHAT_COMPLETIONS_URL = "https://api.deepseek.com/chat/completions"
 MODEL = "deepseek-flash"
+JsonObject = dict[str, Any]
 
 
 class DeepSeekError(Exception):
@@ -38,15 +40,21 @@ def _load_api_key() -> str:
     raise DeepSeekError("请在项目根目录的 .env 中填写 DEEPSEEK_API_KEY。")
 
 
-def stream_reply(messages: list[dict[str, str]]) -> Iterator[str]:
+def stream_completion(
+    messages: list[JsonObject], tools: list[JsonObject], *, tool_choice: str
+) -> Iterator[JsonObject]:
+    payload = {
+        "model": MODEL,
+        "messages": messages,
+        "stream": True,
+        "thinking": {"type": "disabled"},
+    }
+    if tools:
+        payload.update(tools=tools, tool_choice=tool_choice)
+
     request = Request(
         CHAT_COMPLETIONS_URL,
-        data=json.dumps({
-            "model": MODEL,
-            "messages": messages,
-            "stream": True,
-            "thinking": {"type": "disabled"},
-        }).encode("utf-8"),
+        data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
@@ -69,9 +77,7 @@ def stream_reply(messages: list[dict[str, str]]) -> Iterator[str]:
                     raise DeepSeekError("DeepSeek 在生成回答时返回了错误。")
                 choices = chunk.get("choices", [])
                 if choices:
-                    text = choices[0].get("delta", {}).get("content")
-                    if text:
-                        yield text
+                    yield choices[0]
     except HTTPError as error:
         error.close()
         raise DeepSeekError(f"DeepSeek 请求失败（HTTP {error.code}）。") from error

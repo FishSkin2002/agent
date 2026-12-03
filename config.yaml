@@ -1,0 +1,2 @@
+tools:
+  arxiv: true  # 改成 false 关闭 arXiv 检索

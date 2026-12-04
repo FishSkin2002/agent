@@ -64,6 +64,24 @@ def _load_api_key() -> str:
     raise ModelError("请在项目根目录的 .env 中填写 DEEPSEEK_API_KEY。")
 
 
+def _context_limit_error(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error", payload)
+    if not isinstance(error, dict):
+        return False
+    if error.get("code") == "context_length_exceeded":
+        return True
+    message = error.get("message")
+    return isinstance(message, str) and any(
+        fragment in message.lower()
+        for fragment in (
+            "maximum context length", "context length exceeded",
+            "exceeds the model's context", "exceeds the model's maximum context",
+        )
+    )
+
+
 def stream_completion(
     messages: list[JsonObject],
     tools: list[JsonObject],
@@ -106,6 +124,7 @@ def stream_completion(
     )
     if is_deepseek:
         request.add_unredirected_header("Authorization", f"Bearer {_load_api_key()}")
+    context_error = f"{backend}报告输入超出上下文上限。可缩短对话或减少同一对话中读取的论文数量。"
 
     try:
         with urlopen(request, timeout=60) as response:
@@ -120,6 +139,8 @@ def stream_completion(
 
                 chunk = json.loads(data)
                 if chunk.get("error"):
+                    if _context_limit_error(chunk):
+                        raise ModelError(context_error)
                     raise ModelError(f"{backend}在生成回答时返回了错误。")
                 choices = chunk.get("choices", [])
                 if choices:
@@ -134,7 +155,14 @@ def stream_completion(
                 if include_usage and isinstance(usage := chunk.get("usage"), dict):
                     yield {"usage": usage}
     except HTTPError as error:
-        error.close()
+        try:
+            payload = json.loads(error.read(8192)) if error.code in {400, 413, 422} else None
+        except (OSError, HTTPException, ValueError):
+            payload = None
+        finally:
+            error.close()
+        if _context_limit_error(payload):
+            raise ModelError(context_error) from error
         if not is_deepseek and error.code == 404:
             raise ModelError(
                 f"{backend}请求失败（HTTP 404）。请检查 local_model_url 和服务端模型名。"

@@ -37,10 +37,26 @@ class ModelConfig:
 
 
 @dataclass(frozen=True)
+class RagConfig:
+    enabled: bool = False
+    general: bool = True
+    paper_metadata: bool = True
+    paper_fulltext: bool = True
+    google_search: bool = False
+    db_path: Path = CONFIG_FILE.parent / ".rag" / "knowledge.sqlite3"
+    news_recheck_hours: int = 6
+    general_recheck_hours: int = 2160
+    paper_recheck_hours: int = 24
+
+
+@dataclass(frozen=True)
 class Config:
     arxiv_enabled: bool = False
     retrieval: RetrievalOptions = RetrievalOptions()
     model: ModelConfig = ModelConfig()
+    current_time_enabled: bool = False
+    rag: RagConfig = RagConfig()
+    arxiv_fulltext_enabled: bool = False
 
 
 def _read_switches(config: dict, section: str, names: tuple[str, ...]) -> dict[str, bool]:
@@ -79,6 +95,36 @@ def _read_model(config: dict) -> ModelConfig:
     return ModelConfig(name=name, local_url=local_url)
 
 
+def _read_rag(config: dict) -> RagConfig:
+    section = config.get("rag", {})
+    if not isinstance(section, dict):
+        raise ConfigError("config.yaml 中的 rag 必须是一个映射。")
+    defaults = RagConfig()
+    values = _read_switches(config, "rag", ("enabled", "google_search"))
+    levels = section.get("levels", {})
+    if not isinstance(levels, dict):
+        raise ConfigError("config.yaml 中的 rag.levels 必须是一个映射。")
+    for name in ("general", "paper_metadata", "paper_fulltext"):
+        value = levels.get(name, getattr(defaults, name))
+        if type(value) is not bool:
+            raise ConfigError(f"config.yaml 中的 rag.levels.{name} 必须是 true 或 false。")
+        values[name] = value
+
+    db_path = section.get("db_path", str(defaults.db_path))
+    if not isinstance(db_path, str) or not db_path.strip() or "\\x00" in db_path:
+        raise ConfigError("config.yaml 中的 rag.db_path 必须是非空路径。")
+    values["db_path"] = CONFIG_FILE.parent / db_path.strip()
+    freshness = section.get("freshness", {})
+    if not isinstance(freshness, dict):
+        raise ConfigError("config.yaml 中的 rag.freshness 必须是一个映射。")
+    for name in ("news_recheck_hours", "general_recheck_hours", "paper_recheck_hours"):
+        hours = freshness.get(name, getattr(defaults, name))
+        if type(hours) is not int or not 1 <= hours <= 8760:
+            raise ConfigError(f"config.yaml 中的 rag.freshness.{name} 必须为 1 至 8760 的整数。")
+        values[name] = hours
+    return RagConfig(**values)
+
+
 def load_config() -> Config:
     try:
         with CONFIG_FILE.open(encoding="utf-8") as file:
@@ -90,10 +136,14 @@ def load_config() -> Config:
 
     if not isinstance(config, dict):
         raise ConfigError("config.yaml 必须是一个映射。")
-    tools = _read_switches(config, "tools", ("arxiv",))
+    tools = _read_switches(config, "tools", ("arxiv", "current_time", "arxiv_fulltext"))
     retrieval = _read_switches(config, "retrieval", ("rewrite", "expand", "hyde"))
+    rag = _read_rag(config)
+    if "arxiv_fulltext" not in config.get("tools", {}):
+        tools["arxiv_fulltext"] = _read_switches(config, "rag", ("arxiv_fulltext",))["arxiv_fulltext"]
     return Config(
-        arxiv_enabled=tools["arxiv"], retrieval=RetrievalOptions(**retrieval), model=_read_model(config)
+        arxiv_enabled=tools["arxiv"], retrieval=RetrievalOptions(**retrieval), model=_read_model(config),
+        current_time_enabled=tools["current_time"], rag=rag, arxiv_fulltext_enabled=tools["arxiv_fulltext"],
     )
 
 

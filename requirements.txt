@@ -2,3 +2,4 @@ rich>=14.1
 PyYAML>=6.0.2
 pyarrow>=16  # 读取 LitSearch Parquet 数据
 huggingface-hub==1.33.0  # hf 命令，用于下载 LitSearch 数据或本地模型权重
+pypdf>=5  # arXiv 没有可用 HTML 时提取 PDF 原文

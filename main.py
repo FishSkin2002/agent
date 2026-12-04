@@ -36,6 +36,8 @@ def _chat(config: Config) -> int:
             reply = stream_turn(
                 request_messages, arxiv_enabled=config.arxiv_enabled,
                 retrieval=config.retrieval, model=config.model,
+                current_time_enabled=config.current_time_enabled, rag=config.rag,
+                arxiv_fulltext_enabled=config.arxiv_fulltext_enabled,
                 on_context_usage=update_context_usage,
             )
             print_reply(reply)
@@ -65,6 +67,8 @@ def main() -> int:
         reply = stream_turn(
             messages, arxiv_enabled=config.arxiv_enabled,
             retrieval=config.retrieval, model=config.model,
+            current_time_enabled=config.current_time_enabled, rag=config.rag,
+            arxiv_fulltext_enabled=config.arxiv_fulltext_enabled,
         )
         print_reply(reply)
     except (ConfigError, ModelError) as error:

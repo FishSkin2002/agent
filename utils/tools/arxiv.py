@@ -169,14 +169,22 @@ def _with_filters(query: str, filters: str) -> str:
 
 
 def _query_arxiv(query: str, count: int, sort_by: str) -> list[Paper]:
-    params = urlencode({
+    return _fetch_papers({
         "search_query": query,
         "start": 0,
         "max_results": count,
         "sortBy": sort_by,
         "sortOrder": "descending",
     })
-    request = Request(f"{API_URL}?{params}", headers={
+
+
+def lookup_arxiv_paper(arxiv_id: str) -> Paper | None:
+    papers = _fetch_papers({"id_list": arxiv_id, "max_results": 1}, include_dates=True)
+    return papers[0] if papers else None
+
+
+def _fetch_papers(params: dict[str, int | str], *, include_dates: bool = False) -> list[Paper]:
+    request = Request(f"{API_URL}?{urlencode(params)}", headers={
         "Accept": "application/atom+xml",
         "User-Agent": "FishSkin2002-agent/1.0",
     })
@@ -193,7 +201,7 @@ def _query_arxiv(query: str, count: int, sort_by: str) -> list[Paper]:
         if identifier.hostname != "arxiv.org" or not identifier.path.startswith("/abs/"):
             raise ArxivSearchError("arXiv 返回检索错误，请检查查询语法。")
         arxiv_id = identifier.path.removeprefix("/abs/")
-        papers.append({
+        paper = {
             "arxiv_id": arxiv_id,
             "title": _text(entry, "atom:title"),
             "authors": [_text(author, "atom:name") for author in entry.findall("atom:author", ATOM)],
@@ -201,7 +209,13 @@ def _query_arxiv(query: str, count: int, sort_by: str) -> list[Paper]:
             "abstract": _text(entry, "atom:summary"),
             "url": f"https://arxiv.org/abs/{arxiv_id}",
             "pdf_url": f"https://arxiv.org/pdf/{arxiv_id}",
-        })
+        }
+        if include_dates:
+            paper["published_at"] = _text(entry, "atom:published")
+            paper["source_updated_at"] = _text(entry, "atom:updated")
+            paper["categories"] = [item.attrib["term"] for item in entry.findall("atom:category", ATOM)
+                                   if item.attrib.get("term")]
+        papers.append(paper)
     return papers
 
 

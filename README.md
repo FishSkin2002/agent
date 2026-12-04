@@ -50,8 +50,8 @@ python main.py
 
 | 参数 | 填写 | 说明 |
 | --- | --- | --- |
-| `prompt` | 非必填 | 单轮问题，回答后退出。例如 `python main.py "找几篇关于零样本稠密检索的论文"`。 |
-| `-h`、`--help` | 非必填 | 显示命令行帮助。 |
+| `prompt` | 可选 | 单轮问题，回答后退出。例如 `python main.py "找几篇关于零样本稠密检索的论文"`。 |
+| `-h`、`--help` | 可选 | 显示命令行帮助。 |
 
 ### `eval_litsearch.py`
 
@@ -66,6 +66,6 @@ python eval_litsearch.py
 | `--mode {agent,bm25}` | 默认 `agent` | `agent` 运行完整工具调用循环。`bm25` 按原始问题做本地关键词检索。 |
 | `--data-dir PATH` | 默认 `.litsearch/` | LitSearch 数据目录。脚本将缺失文件下载到该目录。 |
 | `--max-searches N` | 默认 `5` | `agent` 模式每题的检索上限，须为正整数。 |
-| `--limit N` | 非必填 | 只评测数据集前 N 道问题，N 须为正整数。 |
-| `--output PATH` | 非必填 | 将包含逐题结果的 JSON 报告写到指定路径。 |
-| `-h`、`--help` | 非必填 | 显示命令行帮助。 |
+| `--limit N` | 可选 | 只评测数据集前 N 道问题，N 须为正整数。 |
+| `--output PATH` | 可选 | 将包含逐题结果的 JSON 报告写到指定路径。 |
+| `-h`、`--help` | 可选 | 显示命令行帮助。 |

@@ -11,17 +11,19 @@ from unittest.mock import patch
 
 from utils import agent
 from utils.config import Config, RetrievalOptions
-from utils.llm import JsonObject, ModelError, merge_tool_call
+from utils.llm import JsonObject, ModelError
 from utils.tools.arxiv import SEARCH_ARXIV, arxiv_tool
 from utils.tools.retrieval import EMBEDDING_MODEL, EmbeddingError, build_search_plan, rank_passages
 
 
 DATASET = "princeton-nlp/LitSearch"
+DATASET_REVISION = "ff5596f547f65a3f097c2b31dc8200ad6c4f1f5b"
+QUERY_FILE = "query/full-00000-of-00001.parquet"
+CORPUS_FILES = tuple(f"corpus_clean/full-{index:05d}-of-00006.parquet" for index in range(6))
 QUERY_COUNT = 597
 PAPER_COUNT = 64_183
 CUTOFFS = (5, 20)
 MAX_SEARCHES_PER_QUERY = 5
-SEARCH_LITSEARCH = "search_litsearch"
 TOKEN_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
 STOP_WORDS = frozenset(
     "a an and are as at be been but by can could did do does for from had has have how i in is it me "
@@ -53,16 +55,78 @@ class SearchResult:
         return [paper_id for paper_id, _, _ in self.papers]
 
 
-def load_litsearch(directory: Path, db: sqlite3.Connection) -> tuple[list[Query], int]:
+def _has_data(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except FileNotFoundError:
+        return False
+
+
+def _complete_local_corpus(directory: Path, pinned: list[Path]) -> list[Path]:
+    # A user-provided directory may contain the same corpus with a different shard layout.
+    candidates = sorted(path for path in (directory / "corpus_clean").glob("full-*.parquet") if _has_data(path))
+    if not set(candidates).difference(pinned):
+        return []
+    try:
+        from pyarrow.parquet import read_metadata
+    except ImportError as error:
+        raise ValueError("读取 LitSearch 需要 PyArrow，请安装 requirements.txt 中的依赖。") from error
+    try:
+        count = sum(read_metadata(path).num_rows for path in candidates)
+    except (OSError, ValueError):
+        return []
+    return candidates if count == PAPER_COUNT else []
+
+
+def prepare_litsearch_data(directory: Path) -> list[Path]:
+    """Complete the local dataset from the pinned revision and return its corpus shards."""
+    corpus_files = [directory / name for name in CORPUS_FILES]
+    missing = [name for name in CORPUS_FILES if not _has_data(directory / name)]
+    if missing and (local := _complete_local_corpus(directory, corpus_files)):
+        missing = []
+        corpus_files = local
+    if not _has_data(directory / QUERY_FILE):
+        missing.insert(0, QUERY_FILE)
+    if not missing:
+        return corpus_files
+
+    try:
+        from huggingface_hub import snapshot_download
+        from httpx import HTTPError
+    except ImportError as error:
+        raise ValueError("自动下载 LitSearch 需要 huggingface-hub，请安装 requirements.txt 中的依赖。") from error
+    print(f"正在下载 LitSearch 缺失的 {len(missing)} 个文件到 {directory}…", file=sys.stderr, flush=True)
+    try:
+        snapshot_download(
+            repo_id=DATASET,
+            repo_type="dataset",
+            revision=DATASET_REVISION,
+            local_dir=directory,
+            allow_patterns=missing,
+        )
+    except (OSError, HTTPError, RuntimeError) as error:
+        raise ValueError(
+            f"无法从 Hugging Face 下载 LitSearch 到 {directory}。请检查网络和目录权限后重试。"
+        ) from error
+    remaining = [name for name in missing if not _has_data(directory / name)]
+    if remaining:
+        raise ValueError(f"LitSearch 下载后仍缺少文件：{', '.join(remaining)}。")
+    return corpus_files
+
+
+def load_litsearch(
+    directory: Path, db: sqlite3.Connection, *, corpus_files: Sequence[Path] | None = None,
+) -> tuple[list[Query], int]:
     try:
         from pyarrow.parquet import ParquetFile, read_table
     except ImportError as error:
         raise ValueError("读取 LitSearch 需要 PyArrow，请按 docs/litsearch.md 安装依赖。") from error
 
-    query_file = directory / "query/full-00000-of-00001.parquet"
-    corpus_files = sorted((directory / "corpus_clean").glob("full-*.parquet"))
+    query_file = directory / QUERY_FILE
+    if corpus_files is None:
+        corpus_files = sorted((directory / "corpus_clean").glob("full-*.parquet"))
     if not query_file.is_file() or not corpus_files:
-        raise ValueError(f"{directory} 缺少 LitSearch 的 query 或 corpus_clean，请按 docs/litsearch.md 准备数据。")
+        raise ValueError(f"{directory} 缺少 LitSearch 的 query 或 corpus_clean 文件。")
 
     rows = read_table(query_file, columns=["query", "specificity", "corpusids"]).to_pylist()
     if len(rows) != QUERY_COUNT:
@@ -113,7 +177,7 @@ def _candidates(db: sqlite3.Connection, expression: str) -> list[tuple[int, str,
     ).fetchall()
 
 
-def _search_tool(options: RetrievalOptions, name: str = SEARCH_LITSEARCH) -> JsonObject:
+def _search_tool(options: RetrievalOptions) -> JsonObject:
     arxiv_properties = arxiv_tool(options)["function"]["parameters"]["properties"]
     properties = {"query": {
         "type": "string",
@@ -126,7 +190,7 @@ def _search_tool(options: RetrievalOptions, name: str = SEARCH_LITSEARCH) -> Jso
     return {
         "type": "function",
         "function": {
-            "name": name,
+            "name": SEARCH_ARXIV,
             "description": "Search paper titles and abstracts in the LitSearch corpus by relevance.",
             "parameters": {
                 "type": "object",
@@ -136,16 +200,6 @@ def _search_tool(options: RetrievalOptions, name: str = SEARCH_LITSEARCH) -> Jso
             },
         },
     }
-
-
-def _search_arguments(function: JsonObject, tool: JsonObject) -> tuple[str, JsonObject]:
-    if function["name"] != tool["function"]["name"]:
-        raise ValueError("模型返回了未知的检索工具。")
-    try:
-        arguments = json.loads(function["arguments"])
-    except json.JSONDecodeError as error:
-        raise ValueError("模型返回的检索参数不是有效的 JSON。") from error
-    return _validate_search_arguments(arguments, tool)
 
 
 def _validate_search_arguments(arguments: object, tool: JsonObject) -> tuple[str, JsonObject]:
@@ -171,36 +225,6 @@ def _observe_usage(completion, usage: list[JsonObject], *args, **kwargs) -> Iter
         yield choice
     if "total_tokens" not in request_usage and {"prompt_tokens", "completion_tokens"} <= request_usage.keys():
         request_usage["total_tokens"] = request_usage["prompt_tokens"] + request_usage["completion_tokens"]
-
-
-def _single_step(
-    db: sqlite3.Connection, question: str, config: Config, usage: list[JsonObject],
-) -> tuple[list[SearchResult], str | None]:
-    tool = _search_tool(config.retrieval)
-    messages = [
-        {"role": "system", "content": (
-            "Retrieve papers for the user's literature search question. Call search_litsearch once "
-            "and fill in the applicable preparation fields from the tool schema."
-        )},
-        {"role": "user", "content": question},
-    ]
-    calls: dict[int, JsonObject] = {}
-    finish_reason = None
-    for choice in _observe_usage(
-        agent.stream_completion, usage, messages, [tool], tool_choice="auto", model=config.model, include_usage=True,
-    ):
-        for fragment in (choice.get("delta") or {}).get("tool_calls") or ():
-            merge_tool_call(calls, fragment)
-        if choice.get("finish_reason"):
-            finish_reason = choice["finish_reason"]
-
-    if finish_reason != "tool_calls" or len(calls) != 1:
-        return [], "模型应返回一次完整的 LitSearch 工具调用。"
-    try:
-        query, preparation = _search_arguments(next(iter(calls.values()))["function"], tool)
-    except ValueError as error:
-        return [SearchResult([], error=str(error))], None
-    return [_retrieve(db, query, preparation, config.retrieval)], None
 
 
 def _retrieve(
@@ -247,7 +271,7 @@ def _run_agent(
         )},
         {"role": "user", "content": question},
     ]
-    tool = _search_tool(config.retrieval, SEARCH_ARXIV)
+    tool = _search_tool(config.retrieval)
     searches: list[SearchResult] = []
 
     def search(
@@ -403,7 +427,7 @@ def _summarize(rows: list[JsonObject], mode: str) -> JsonObject:
     summary = {
         key: mean(row[key] for row in rows) if rows else None for key in metric_keys
     }
-    if mode != "agent":
+    if mode == "bm25":
         summary.update({f"recall@{k}": summary[f"final_recall@{k}"] for k in CUTOFFS})
     usage = [row["token_usage"] for row in rows]
     return {
@@ -427,9 +451,9 @@ def evaluate(
     db: sqlite3.Connection, queries: list[Query], config: Config | None, *, mode: str,
     max_searches: int = MAX_SEARCHES_PER_QUERY,
 ) -> JsonObject:
-    if mode not in {"agent", "single-step", "bm25"} or max_searches < 1:
+    if mode not in {"agent", "bm25"} or max_searches < 1:
         raise ValueError("LitSearch 测评模式或检索调用上限无效。")
-    if mode != "bm25" and config is None:
+    if mode == "agent" and config is None:
         raise ValueError("模型评测需要配置。")
     results = []
     for index, query in enumerate(queries, 1):
@@ -440,16 +464,13 @@ def evaluate(
         if mode == "bm25" or config is None:
             searches = [_retrieve(db, query.text, {}, RetrievalOptions())]
             final_ids = searches[0].corpus_ids
-        elif mode == "agent":
-            searches, final_ids, error, output_error = _run_agent(db, query.text, config, max_searches, usage)
         else:
-            searches, error = _single_step(db, query.text, config, usage)
-            final_ids = searches[0].corpus_ids if searches else []
+            searches, final_ids, error, output_error = _run_agent(db, query.text, config, max_searches, usage)
         result = _score(
             query, searches, final_ids, elapsed=perf_counter() - start, usage=usage,
-            tool_calls=len(searches) if mode != "bm25" else 0, error=error, output_error=output_error,
+            tool_calls=len(searches) if mode == "agent" else 0, error=error, output_error=output_error,
         )
-        if mode != "agent":
+        if mode == "bm25":
             result.update({f"recall@{k}": result[f"final_recall@{k}"] for k in CUTOFFS})
         results.append(result)
         if index == 1 or index % 25 == 0 or index == len(queries):

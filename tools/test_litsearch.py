@@ -2,10 +2,85 @@ import json
 import sqlite3
 import unittest
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from tools.litsearch import Query, evaluate
+from tools.litsearch import (
+    CORPUS_FILES, DATASET, DATASET_REVISION, QUERY_FILE, Query, evaluate, prepare_litsearch_data,
+)
 from utils.config import Config, RetrievalOptions
+
+
+class LitSearchDatasetTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.data_dir = Path(temporary.name) / "custom-data"
+
+    def put_file(self, name, contents=b"fixture"):
+        path = self.data_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+        return path
+
+    def test_complete_dataset_does_not_contact_hugging_face(self):
+        self.put_file(QUERY_FILE)
+        expected = [self.put_file(name) for name in CORPUS_FILES]
+        with patch("huggingface_hub.snapshot_download") as download:
+            self.assertEqual(prepare_litsearch_data(self.data_dir), expected)
+            download.assert_not_called()
+
+    def test_first_run_downloads_pinned_query_and_corpus(self):
+        def download_files(**arguments):
+            for name in arguments["allow_patterns"]:
+                self.put_file(name)
+
+        with patch("huggingface_hub.snapshot_download", side_effect=download_files) as download:
+            self.assertEqual(prepare_litsearch_data(self.data_dir), [self.data_dir / name for name in CORPUS_FILES])
+        download.assert_called_once_with(
+            repo_id=DATASET, repo_type="dataset", revision=DATASET_REVISION,
+            local_dir=self.data_dir, allow_patterns=[QUERY_FILE, *CORPUS_FILES],
+        )
+
+    def test_partial_dataset_downloads_only_missing_or_empty_files(self):
+        self.put_file(QUERY_FILE)
+        for name in CORPUS_FILES[:-2]:
+            self.put_file(name, b"existing")
+        self.put_file(CORPUS_FILES[-2], b"")
+
+        def download_files(**arguments):
+            for name in arguments["allow_patterns"]:
+                self.put_file(name)
+
+        with patch("huggingface_hub.snapshot_download", side_effect=download_files) as download:
+            prepare_litsearch_data(self.data_dir)
+            prepare_litsearch_data(self.data_dir)
+
+        self.assertEqual(download.call_count, 1)
+        self.assertEqual(download.call_args.kwargs["allow_patterns"], list(CORPUS_FILES[-2:]))
+        self.assertEqual((self.data_dir / CORPUS_FILES[0]).read_bytes(), b"existing")
+
+    def test_complete_local_corpus_with_different_shards_is_reused(self):
+        import pyarrow as pa
+        from pyarrow.parquet import write_table
+
+        self.put_file(QUERY_FILE)
+        shard = self.put_file("corpus_clean/full-00000-of-00001.parquet")
+        write_table(pa.table({"corpusid": [123]}), shard)
+        with patch("tools.litsearch.PAPER_COUNT", 1), patch("huggingface_hub.snapshot_download") as download:
+            self.assertEqual(prepare_litsearch_data(self.data_dir), [shard])
+            download.assert_not_called()
+
+    def test_network_failure_reports_download_error(self):
+        with patch("huggingface_hub.snapshot_download", side_effect=OSError("network unavailable")):
+            with self.assertRaisesRegex(ValueError, "无法从 Hugging Face 下载 LitSearch"):
+                prepare_litsearch_data(self.data_dir)
+
+    def test_download_that_leaves_files_missing_fails_before_indexing(self):
+        with patch("huggingface_hub.snapshot_download"):
+            with self.assertRaisesRegex(ValueError, QUERY_FILE):
+                prepare_litsearch_data(self.data_dir)
 
 
 class LitSearchTests(unittest.TestCase):
@@ -23,7 +98,7 @@ class LitSearchTests(unittest.TestCase):
         )
         self.question = Query(0, "alpha", 1, (2, 900001))
 
-    def run_model(self, *responses, config=Config(), mode="agent", max_searches=5, with_usage=True):
+    def run_model(self, *responses, config=Config(), max_searches=5, with_usage=True):
         batches = iter(responses)
         requests = []
 
@@ -50,7 +125,7 @@ class LitSearchTests(unittest.TestCase):
                 yield {"usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}}
 
         with patch("utils.agent.stream_completion", side_effect=complete):
-            report = evaluate(self.db, [self.question], config, mode=mode, max_searches=max_searches)
+            report = evaluate(self.db, [self.question], config, mode="agent", max_searches=max_searches)
         return report, requests
 
     def test_real_harness_feeds_back_search_and_scores_the_models_own_ranking(self):
@@ -162,11 +237,12 @@ class LitSearchTests(unittest.TestCase):
         self.assertEqual(result["searches"][0]["retrieval_steps"], ["hyde_rerank"])
         self.assertEqual(requests[0][2], "search_arxiv")
 
-    def test_legacy_baseline_only_prepares_one_query(self):
-        report, requests = self.run_model(['{"query": "beta"}'], mode="single-step")
+    def test_agent_with_one_search_still_submits_its_final_ranking(self):
+        report, requests = self.run_model(['{"query": "beta"}'], '{"paper_ids": [3, 2]}', max_searches=1)
         result = report["results"][0]
-        self.assertEqual([request[2] for request in requests], ["search_litsearch"])
-        self.assertEqual(result["retrieved_ids"], [2, 3])
-        self.assertEqual(result["recall@20"], 0.5)
-        self.assertEqual(result["first_step_recall@20"], result["final_recall@20"])
-        self.assertEqual(report["metrics"]["all"]["token_usage"]["total_tokens"], 12)
+        self.assertEqual(report["max_searches_per_query"], 1)
+        self.assertEqual(result["tool_calls"], 1)
+        self.assertEqual([request[1] for request in requests], ["auto", "none"])
+        self.assertEqual(result["first_step_retrieved_ids"], [2, 3])
+        self.assertEqual(result["final_ranked_ids"], [3, 2])
+        self.assertIsNone(result["final_output_error"])

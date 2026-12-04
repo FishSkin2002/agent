@@ -6,14 +6,17 @@
 python -m pip install -r requirements.txt
 ```
 
-默认对话模型使用 `DEEPSEEK_API_KEY`。使用百炼向量嵌入时设置 `DASHSCOPE_API_KEY`，使用 Google 检索时设置 `SERPAPI_API_KEY`。可以通过环境变量或项目根目录的 `.env` 配置密钥。
+默认对话模型使用 `DEEPSEEK_API_KEY`。使用百炼向量嵌入时设置 `DASHSCOPE_API_KEY`。使用 Google 网页和新闻检索时，设置 `SERPAPI_API_KEY` 并开启 `tools.google_search`。可以通过环境变量或项目根目录的 `.env` 配置密钥。
+
+Google 检索可独立使用。启用 RAG 的通用知识库后，可以按需保存搜索摘要。
 
 ## 项目目录
 
 ```text
 .
 ├── main.py                        # 终端对话入口
-├── config.yaml                    # Agent 配置
+├── configs/                       # Agent 配置
+│   └── default.yaml               # 默认配置
 ├── requirements.txt               # Python 依赖清单
 ├── utils/                         # 智能体运行代码
 │   ├── agent.py                   # 工具调用与对话历史
@@ -44,13 +47,15 @@ python -m pip install -r requirements.txt
 
 ### `main.py`
 
-在终端启动论文检索智能体。直接运行会进入多轮对话，输入 `/exit` 或按 `Ctrl+D` 退出。模型、工具和 RAG 开关读取 [config.yaml](config.yaml)。
+在终端启动论文检索智能体。直接运行会读取 `configs/default.yaml` 并进入多轮对话，输入 `/exit` 或按 `Ctrl+D` 退出。可以复制默认配置为 `configs/local.yaml`，修改模型、工具或 RAG 设置，再通过 `--config` 选择。配置中的相对 `rag.db_path` 以项目根目录为基准。
 
 ```bash
 python main.py
+python main.py --config local
 ```
 
 | 参数 | 填写 | 说明 |
 | --- | --- | --- |
 | `prompt` | 可选 | 单轮问题，回答后退出。例如 `python main.py "找几篇关于零样本稠密检索的论文"`。 |
+| `--config 名称` | 默认 `default` | 选择 `configs/` 下的配置。可填写名称（自动补 `.yaml`）或带 `.yaml`、`.yml` 后缀的文件名。 |
 | `-h`、`--help` | 可选 | 显示命令行帮助。 |

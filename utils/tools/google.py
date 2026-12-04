@@ -1,11 +1,13 @@
 import json
+from collections.abc import Callable
 from datetime import date, datetime
+from functools import partial
 from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from ..config import ConfigError, read_env
+from ..config import ConfigError, RagConfig, read_env
 from ..llm import JsonObject
 from .current_time import utc_now
 
@@ -14,33 +16,6 @@ SEARCH_GOOGLE = "search_google"
 SERPAPI_URL = "https://serpapi.com/search"
 RESPONSE_LIMIT = 2 * 1024 * 1024
 PERIODS = {"day": "d", "week": "w", "month": "m", "year": "y"}
-
-GOOGLE_TOOL = {
-    "type": "function",
-    "function": {
-        "name": SEARCH_GOOGLE,
-        "description": (
-            "在线查找通用知识、新闻或复核本地资料。只发送公开检索词。结果为 Google 搜索摘要，"
-            "引用实际返回的链接，区分搜索摘要和原文。日期缺失时说明无法核实发布日期。"
-            "用户希望长期保存时设 save_to_kb=true。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "maxLength": 400},
-                "news": {"type": "boolean", "description": "true 时使用 Google 新闻搜索。"},
-                "published_after": {"type": "string", "description": "起始日期 YYYY-MM-DD，含当天。"},
-                "published_before": {"type": "string", "description": "截止日期 YYYY-MM-DD，含当天。"},
-                "period": {"type": "string", "enum": ["any", *PERIODS]},
-                "refresh": {"type": "boolean", "description": "需要核验最新资料时绕过服务缓存。"},
-                "max_results": {"type": "integer", "minimum": 1, "maximum": 10},
-                "save_to_kb": {"type": "boolean", "description": "依据用户意图选择是否保存摘要。"},
-            },
-            "required": ["query"],
-            "additionalProperties": False,
-        },
-    },
-}
 
 
 class GoogleSearchError(Exception):
@@ -195,3 +170,42 @@ def search_google(
         "searched_at": utc_now().isoformat(timespec="seconds"),
         "results": results,
     }
+
+
+def google_tool(options: RagConfig) -> tuple[JsonObject, Callable[..., JsonObject]]:
+    description = (
+        "在线查找通用知识、新闻或复核本地资料。只发送公开检索词。结果为 Google 搜索摘要，"
+        "引用实际返回的链接，区分搜索摘要和原文。日期缺失时说明无法核实发布日期。"
+    )
+    properties: JsonObject = {
+        "query": {"type": "string", "maxLength": 400},
+        "news": {"type": "boolean", "description": "true 时使用 Google 新闻搜索。"},
+        "published_after": {"type": "string", "description": "起始日期 YYYY-MM-DD，含当天。"},
+        "published_before": {"type": "string", "description": "截止日期 YYYY-MM-DD，含当天。"},
+        "period": {"type": "string", "enum": ["any", *PERIODS]},
+        "refresh": {"type": "boolean", "description": "需要核验最新资料时绕过服务缓存。"},
+        "max_results": {"type": "integer", "minimum": 1, "maximum": 10},
+    }
+    handler: Callable[..., JsonObject] = search_google
+    if options.enabled and options.general:
+        from ..rag.service import google_knowledge
+
+        properties["save_to_kb"] = {
+            "type": "boolean",
+            "description": "用户希望长期保存时设为 true。省略时仅搜索。",
+        }
+        handler = partial(google_knowledge, options=options)
+
+    return {
+        "type": "function",
+        "function": {
+            "name": SEARCH_GOOGLE,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    }, handler

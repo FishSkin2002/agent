@@ -39,6 +39,7 @@ def _chat(config: Config) -> int:
                 retrieval=config.retrieval, model=config.model,
                 current_time_enabled=config.current_time_enabled, rag=config.rag,
                 arxiv_fulltext_enabled=config.arxiv_fulltext_enabled,
+                google_search_enabled=config.google_search_enabled,
                 local_files=mentioned_local_files(prompt),
                 on_context_usage=update_context_usage,
             )
@@ -54,11 +55,12 @@ def _chat(config: Config) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="在终端与智能体流式对话。")
+    parser.add_argument("--config", metavar="名称", help="configs/ 下的配置名称或 YAML 文件名（默认 default）")
     parser.add_argument("prompt", nargs="?", help="可选的单轮问题")
     args = parser.parse_args()
 
     try:
-        config = load_config()
+        config = load_config(args.config)
         if args.prompt is None:
             return _chat(config)
 
@@ -71,6 +73,7 @@ def main() -> int:
             retrieval=config.retrieval, model=config.model,
             current_time_enabled=config.current_time_enabled, rag=config.rag,
             arxiv_fulltext_enabled=config.arxiv_fulltext_enabled,
+            google_search_enabled=config.google_search_enabled,
             local_files=mentioned_local_files(prompt),
         )
         print_reply(reply)

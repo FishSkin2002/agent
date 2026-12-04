@@ -147,8 +147,8 @@ def search_knowledge(
 def google_knowledge(
     query: str, *, options: RagConfig, save_to_kb: bool = False, **search_options,
 ) -> JsonObject:
-    if not (options.enabled and options.general and options.google_search):
-        raise ValueError("通用知识的 Google 搜索未启用。")
+    if not (options.enabled and options.general):
+        raise ValueError("通用知识库未启用。")
     if type(save_to_kb) is not bool:
         raise ValueError("save_to_kb 必须是布尔值。")
     response = search_google(query, **search_options)

@@ -25,7 +25,7 @@ class SearchPlan:
 
 
 class EmbeddingError(Exception):
-    """HyDE 嵌入模型不可用或推理失败。"""
+    """嵌入模型不可用或推理失败。"""
 
 
 def _can_rewrite(query: str) -> bool:
@@ -99,7 +99,7 @@ def _embedding_url(base_url: str) -> str:
     return f"{base_url}/embeddings"
 
 
-def _embed_batch(texts: list[str], url: str, api_key: str) -> list[list[float]]:
+def _embed_batch(texts: list[str], url: str, api_key: str, *, timeout: float = 30) -> list[list[float]]:
     payload = {"model": EMBEDDING_MODEL, "input": texts, "encoding_format": "float"}
     request = Request(
         url,
@@ -109,7 +109,7 @@ def _embed_batch(texts: list[str], url: str, api_key: str) -> list[list[float]]:
     )
     request.add_unredirected_header("Authorization", f"Bearer {api_key}")
     try:
-        with urlopen(request, timeout=30) as response:
+        with urlopen(request, timeout=timeout) as response:
             result = json.load(response)
     except HTTPError as error:
         error.close()
@@ -135,8 +135,8 @@ def _embed_batch(texts: list[str], url: str, api_key: str) -> list[list[float]]:
     return [vectors[index] for index in range(len(texts))]
 
 
-def rank_passages(hypothetical_abstract: str, passages: list[str]) -> list[int]:
-    if not passages:
+def embed_texts(texts: list[str], *, timeout: float = 30) -> list[list[float]]:
+    if not texts:
         return []
     try:
         api_key = read_env("DASHSCOPE_API_KEY")
@@ -147,15 +147,19 @@ def rank_passages(hypothetical_abstract: str, passages: list[str]) -> list[int]:
         raise EmbeddingError("请在环境变量或项目根目录的 .env 中配置 DASHSCOPE_API_KEY。")
 
     url = _embedding_url(base_url)
-    texts = [hypothetical_abstract, *passages]
     vectors = []
     for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
         batch = texts[start:start + EMBEDDING_BATCH_SIZE]
-        vectors.extend(_embed_batch(batch, url, api_key))
-
-    reference, *candidates = vectors
-    if any(len(candidate) != len(reference) for candidate in candidates):
+        vectors.extend(_embed_batch(batch, url, api_key, timeout=timeout))
+    if any(len(vector) != len(vectors[0]) for vector in vectors):
         raise EmbeddingError("百炼返回的嵌入向量维度不一致。")
+    return vectors
+
+
+def rank_passages(hypothetical_abstract: str, passages: list[str]) -> list[int]:
+    if not passages:
+        return []
+    reference, *candidates = embed_texts([hypothetical_abstract, *passages])
     reference_norm = hypot(*reference)
 
     def score(index: int) -> float:

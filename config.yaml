@@ -4,6 +4,21 @@ local_model_url: http://127.0.0.1:8000/v1  # 本地 Qwen 的兼容 API，启动�
 
 tools:
   arxiv: true  # 改成 false 关闭 arXiv 检索
+  arxiv_fulltext: true  # 独立读取 arXiv 原文，关闭 RAG 时提供全文对比基线
+  current_time: false  # 只读当前时刻，支持 UTC 和 Asia/Shanghai
+
+rag:
+  enabled: false
+  levels:
+    general: true
+    paper_metadata: true
+    paper_fulltext: true
+  google_search: false  # 需要 SERPAPI_API_KEY
+  db_path: .rag/knowledge.sqlite3
+  freshness:
+    news_recheck_hours: 6
+    general_recheck_hours: 2160
+    paper_recheck_hours: 24
 
 retrieval:
   rewrite: true  # 提示模型在调用工具前改写英文检索词

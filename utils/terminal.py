@@ -56,6 +56,8 @@ def _print_text(chunks: Iterator[str | Activity]) -> str:
                 parts.append(chunk)
             elif chunk.kind == "query":
                 diagnostics.print(_query_text(chunk.text))
+            elif chunk.kind == "tool" and "（读取" in chunk.text:
+                diagnostics.print(Text(f"调用工具 · {chunk.text}", style="dim"))
     finally:
         if parts:
             print(flush=True)

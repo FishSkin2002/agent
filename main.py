@@ -3,6 +3,7 @@ import sys
 
 from utils.agent import stream_turn
 from utils.config import Config, ConfigError, load_config
+from utils.context_compression import HistoryCompression
 from utils.llm import JsonObject, ModelError, context_window
 from utils.terminal import print_message_header, print_reply
 from utils.tools.local_file import mentioned_local_files
@@ -11,6 +12,7 @@ from utils.tools.local_file import mentioned_local_files
 def _chat(config: Config) -> int:
     messages: list[JsonObject] = []
     retained_knowledge: dict[str, JsonObject] = {}
+    history_compression = HistoryCompression(config.context_management.compression)
     used: int | None = 0
     limit = context_window(config.model)
 
@@ -50,6 +52,7 @@ def _chat(config: Config) -> int:
                 local_files=mentioned_local_files(prompt),
                 on_context_usage=update_context_usage,
                 context_management=config.context_management, retained_knowledge=retained_knowledge,
+                history_compression=history_compression, context_limit=limit,
             )
             print_reply(reply)
         except ModelError as error:

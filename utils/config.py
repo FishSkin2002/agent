@@ -54,8 +54,17 @@ class RagConfig:
 
 
 @dataclass(frozen=True)
+class ContextCompressionConfig:
+    enabled: bool = True
+    trigger_ratio: float = 0.85
+    target_ratio: float = 0.65
+    protected_turns: int = 3
+
+
+@dataclass(frozen=True)
 class ContextManagementConfig:
     rag_knowledge: bool = True
+    compression: ContextCompressionConfig = ContextCompressionConfig()
 
 
 @dataclass(frozen=True)
@@ -159,15 +168,37 @@ def _read_rag(config: dict) -> RagConfig:
     return RagConfig(**values)
 
 
+def _read_context_management(config: dict) -> ContextManagementConfig:
+    defaults = ContextManagementConfig()
+    switches = _read_switches(config, "context_management", ("rag_knowledge",), default=defaults.rag_knowledge)
+    section = config.get("context_management", {}).get("compression", {})
+    prefix = "context_management.compression"
+    if not isinstance(section, dict):
+        raise ConfigError(f"{prefix} 必须是一个映射。")
+    compression = defaults.compression
+    enabled = section.get("enabled", compression.enabled)
+    trigger = section.get("trigger_ratio", compression.trigger_ratio)
+    target = section.get("target_ratio", compression.target_ratio)
+    protected = section.get("protected_turns", compression.protected_turns)
+    if type(enabled) is not bool:
+        raise ConfigError(f"{prefix}.enabled 必须是 true 或 false。")
+    if type(trigger) not in (float, int) or type(target) not in (float, int) or not 0 < target < trigger <= 1:
+        raise ConfigError(f"{prefix} 的阈值须满足 0 < target_ratio < trigger_ratio <= 1。")
+    if type(protected) is not int or protected < 3:
+        raise ConfigError(f"{prefix}.protected_turns 必须是至少为 3 的整数。")
+    compression = ContextCompressionConfig(
+        enabled=enabled, trigger_ratio=trigger, target_ratio=target, protected_turns=protected,
+    )
+    return ContextManagementConfig(**switches, compression=compression)
+
+
 def _parse_config(config: object) -> Config:
     if not isinstance(config, dict):
         raise ConfigError("配置内容必须是一个映射。")
     tools = _read_switches(config, "tools", ("arxiv", "current_time", "arxiv_fulltext", "google_search"))
     retrieval = _read_switches(config, "retrieval", ("rewrite", "expand", "hyde"))
     rag = _read_rag(config)
-    context_management = ContextManagementConfig(**_read_switches(
-        config, "context_management", ("rag_knowledge",), default=ContextManagementConfig().rag_knowledge,
-    ))
+    context_management = _read_context_management(config)
     if "arxiv_fulltext" not in config.get("tools", {}):
         tools["arxiv_fulltext"] = _read_switches(config, "rag", ("arxiv_fulltext",))["arxiv_fulltext"]
     if "google_search" not in config.get("tools", {}):

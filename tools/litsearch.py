@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from utils import agent
 from utils.config import Config, RetrievalOptions
-from utils.llm import JsonObject, ModelError, merge_tool_call
+from utils.llm import JsonObject, ModelError
 from utils.tools.arxiv import SEARCH_ARXIV, arxiv_tool
 from utils.tools.retrieval import EMBEDDING_MODEL, EmbeddingError, build_search_plan, rank_passages
 
@@ -24,7 +24,6 @@ QUERY_COUNT = 597
 PAPER_COUNT = 64_183
 CUTOFFS = (5, 20)
 MAX_SEARCHES_PER_QUERY = 5
-SEARCH_LITSEARCH = "search_litsearch"
 TOKEN_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
 STOP_WORDS = frozenset(
     "a an and are as at be been but by can could did do does for from had has have how i in is it me "
@@ -178,7 +177,7 @@ def _candidates(db: sqlite3.Connection, expression: str) -> list[tuple[int, str,
     ).fetchall()
 
 
-def _search_tool(options: RetrievalOptions, name: str = SEARCH_LITSEARCH) -> JsonObject:
+def _search_tool(options: RetrievalOptions) -> JsonObject:
     arxiv_properties = arxiv_tool(options)["function"]["parameters"]["properties"]
     properties = {"query": {
         "type": "string",
@@ -191,7 +190,7 @@ def _search_tool(options: RetrievalOptions, name: str = SEARCH_LITSEARCH) -> Jso
     return {
         "type": "function",
         "function": {
-            "name": name,
+            "name": SEARCH_ARXIV,
             "description": "Search paper titles and abstracts in the LitSearch corpus by relevance.",
             "parameters": {
                 "type": "object",
@@ -201,16 +200,6 @@ def _search_tool(options: RetrievalOptions, name: str = SEARCH_LITSEARCH) -> Jso
             },
         },
     }
-
-
-def _search_arguments(function: JsonObject, tool: JsonObject) -> tuple[str, JsonObject]:
-    if function["name"] != tool["function"]["name"]:
-        raise ValueError("模型返回了未知的检索工具。")
-    try:
-        arguments = json.loads(function["arguments"])
-    except json.JSONDecodeError as error:
-        raise ValueError("模型返回的检索参数不是有效的 JSON。") from error
-    return _validate_search_arguments(arguments, tool)
 
 
 def _validate_search_arguments(arguments: object, tool: JsonObject) -> tuple[str, JsonObject]:
@@ -236,36 +225,6 @@ def _observe_usage(completion, usage: list[JsonObject], *args, **kwargs) -> Iter
         yield choice
     if "total_tokens" not in request_usage and {"prompt_tokens", "completion_tokens"} <= request_usage.keys():
         request_usage["total_tokens"] = request_usage["prompt_tokens"] + request_usage["completion_tokens"]
-
-
-def _single_step(
-    db: sqlite3.Connection, question: str, config: Config, usage: list[JsonObject],
-) -> tuple[list[SearchResult], str | None]:
-    tool = _search_tool(config.retrieval)
-    messages = [
-        {"role": "system", "content": (
-            "Retrieve papers for the user's literature search question. Call search_litsearch once "
-            "and fill in the applicable preparation fields from the tool schema."
-        )},
-        {"role": "user", "content": question},
-    ]
-    calls: dict[int, JsonObject] = {}
-    finish_reason = None
-    for choice in _observe_usage(
-        agent.stream_completion, usage, messages, [tool], tool_choice="auto", model=config.model, include_usage=True,
-    ):
-        for fragment in (choice.get("delta") or {}).get("tool_calls") or ():
-            merge_tool_call(calls, fragment)
-        if choice.get("finish_reason"):
-            finish_reason = choice["finish_reason"]
-
-    if finish_reason != "tool_calls" or len(calls) != 1:
-        return [], "模型应返回一次完整的 LitSearch 工具调用。"
-    try:
-        query, preparation = _search_arguments(next(iter(calls.values()))["function"], tool)
-    except ValueError as error:
-        return [SearchResult([], error=str(error))], None
-    return [_retrieve(db, query, preparation, config.retrieval)], None
 
 
 def _retrieve(
@@ -312,7 +271,7 @@ def _run_agent(
         )},
         {"role": "user", "content": question},
     ]
-    tool = _search_tool(config.retrieval, SEARCH_ARXIV)
+    tool = _search_tool(config.retrieval)
     searches: list[SearchResult] = []
 
     def search(
@@ -468,7 +427,7 @@ def _summarize(rows: list[JsonObject], mode: str) -> JsonObject:
     summary = {
         key: mean(row[key] for row in rows) if rows else None for key in metric_keys
     }
-    if mode != "agent":
+    if mode == "bm25":
         summary.update({f"recall@{k}": summary[f"final_recall@{k}"] for k in CUTOFFS})
     usage = [row["token_usage"] for row in rows]
     return {
@@ -492,9 +451,9 @@ def evaluate(
     db: sqlite3.Connection, queries: list[Query], config: Config | None, *, mode: str,
     max_searches: int = MAX_SEARCHES_PER_QUERY,
 ) -> JsonObject:
-    if mode not in {"agent", "single-step", "bm25"} or max_searches < 1:
+    if mode not in {"agent", "bm25"} or max_searches < 1:
         raise ValueError("LitSearch 测评模式或检索调用上限无效。")
-    if mode != "bm25" and config is None:
+    if mode == "agent" and config is None:
         raise ValueError("模型评测需要配置。")
     results = []
     for index, query in enumerate(queries, 1):
@@ -505,16 +464,13 @@ def evaluate(
         if mode == "bm25" or config is None:
             searches = [_retrieve(db, query.text, {}, RetrievalOptions())]
             final_ids = searches[0].corpus_ids
-        elif mode == "agent":
-            searches, final_ids, error, output_error = _run_agent(db, query.text, config, max_searches, usage)
         else:
-            searches, error = _single_step(db, query.text, config, usage)
-            final_ids = searches[0].corpus_ids if searches else []
+            searches, final_ids, error, output_error = _run_agent(db, query.text, config, max_searches, usage)
         result = _score(
             query, searches, final_ids, elapsed=perf_counter() - start, usage=usage,
-            tool_calls=len(searches) if mode != "bm25" else 0, error=error, output_error=output_error,
+            tool_calls=len(searches) if mode == "agent" else 0, error=error, output_error=output_error,
         )
-        if mode != "agent":
+        if mode == "bm25":
             result.update({f"recall@{k}": result[f"final_recall@{k}"] for k in CUTOFFS})
         results.append(result)
         if index == 1 or index % 25 == 0 or index == len(queries):

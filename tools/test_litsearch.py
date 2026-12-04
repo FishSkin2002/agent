@@ -98,7 +98,7 @@ class LitSearchTests(unittest.TestCase):
         )
         self.question = Query(0, "alpha", 1, (2, 900001))
 
-    def run_model(self, *responses, config=Config(), mode="agent", max_searches=5, with_usage=True):
+    def run_model(self, *responses, config=Config(), max_searches=5, with_usage=True):
         batches = iter(responses)
         requests = []
 
@@ -125,7 +125,7 @@ class LitSearchTests(unittest.TestCase):
                 yield {"usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}}
 
         with patch("utils.agent.stream_completion", side_effect=complete):
-            report = evaluate(self.db, [self.question], config, mode=mode, max_searches=max_searches)
+            report = evaluate(self.db, [self.question], config, mode="agent", max_searches=max_searches)
         return report, requests
 
     def test_real_harness_feeds_back_search_and_scores_the_models_own_ranking(self):
@@ -237,11 +237,12 @@ class LitSearchTests(unittest.TestCase):
         self.assertEqual(result["searches"][0]["retrieval_steps"], ["hyde_rerank"])
         self.assertEqual(requests[0][2], "search_arxiv")
 
-    def test_legacy_baseline_only_prepares_one_query(self):
-        report, requests = self.run_model(['{"query": "beta"}'], mode="single-step")
+    def test_agent_with_one_search_still_submits_its_final_ranking(self):
+        report, requests = self.run_model(['{"query": "beta"}'], '{"paper_ids": [3, 2]}', max_searches=1)
         result = report["results"][0]
-        self.assertEqual([request[2] for request in requests], ["search_litsearch"])
-        self.assertEqual(result["retrieved_ids"], [2, 3])
-        self.assertEqual(result["recall@20"], 0.5)
-        self.assertEqual(result["first_step_recall@20"], result["final_recall@20"])
-        self.assertEqual(report["metrics"]["all"]["token_usage"]["total_tokens"], 12)
+        self.assertEqual(report["max_searches_per_query"], 1)
+        self.assertEqual(result["tool_calls"], 1)
+        self.assertEqual([request[1] for request in requests], ["auto", "none"])
+        self.assertEqual(result["first_step_retrieved_ids"], [2, 3])
+        self.assertEqual(result["final_ranked_ids"], [3, 2])
+        self.assertIsNone(result["final_output_error"])

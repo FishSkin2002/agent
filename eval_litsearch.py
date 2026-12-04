@@ -21,8 +21,8 @@ def main() -> int:
         help="LitSearch 数据目录，默认 .litsearch。缺失文件会自动下载到该目录",
     )
     parser.add_argument(
-        "--mode", choices=("agent", "single-step", "bm25"), default="agent",
-        help="agent 运行完整工具循环，single-step 运行原单步模型基线，bm25 直接检索原始问题。默认 agent",
+        "--mode", choices=("agent", "bm25"), default="agent",
+        help="agent 运行完整工具循环，bm25 直接检索原始问题。默认 agent",
     )
     parser.add_argument(
         "--max-searches", type=int,
@@ -37,7 +37,7 @@ def main() -> int:
         parser.error("--max-searches 仅用于 agent 模式，且必须是正整数。")
 
     try:
-        config = load_config() if args.mode != "bm25" else None
+        config = load_config() if args.mode == "agent" else None
         corpus_files = prepare_litsearch_data(args.data_dir)
         with closing(sqlite3.connect(":memory:")) as db:
             print("正在索引 LitSearch 论文标题和摘要…", file=sys.stderr, flush=True)

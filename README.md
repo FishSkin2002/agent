@@ -10,26 +10,38 @@ python -m pip install -r requirements.txt
 
 ## 项目目录
 
-- **根目录**放对话入口 `main.py`、LitSearch 测评入口 `eval_litsearch.py`、运行配置 [config.yaml](config.yaml) 和依赖清单 [requirements.txt](requirements.txt)。
-- **`utils/`** 放智能体运行代码。
-  - [agent.py](utils/agent.py) 注册并执行工具，管理对话历史。
-  - [config.py](utils/config.py) 读取模型、工具、知识库配置和环境变量。
-  - [llm.py](utils/llm.py) 调用 DeepSeek 或本地模型接口，处理流式响应和工具调用。
-  - [reasoning.py](utils/reasoning.py) 解析模型输出中的思路摘要。
-  - [terminal.py](utils/terminal.py) 渲染终端对话、检索过程和回答。
-- **`utils/tools/`** 放智能体工具和检索、入库实现。
-  - [arxiv.py](utils/tools/arxiv.py) 搜索 arXiv 论文，获取标题、摘要和论文链接。
-  - [arxiv_fulltext.py](utils/tools/arxiv_fulltext.py) 按 arXiv 版本读取 HTML 或 PDF 原文。
-  - [current_time.py](utils/tools/current_time.py) 读取当前时刻并返回指定时区的时间。
-  - [google.py](utils/tools/google.py) 通过 SerpApi 搜索 Google 网页和新闻。
-  - [rag.py](utils/tools/rag.py) 检索通用知识、论文元数据和论文片段，处理按需入库。
-  - [knowledge.py](utils/tools/knowledge.py) 用 SQLite 存储知识、入库时间和向量，管理索引。
-  - [chunking.py](utils/tools/chunking.py) 按文档结构递归切分正文，保留来源位置。
-  - [retrieval.py](utils/tools/retrieval.py) 生成检索式，调用百炼生成向量或对候选重排。
-  - [import_knowledge.py](utils/tools/import_knowledge.py) 将本地 JSONL 或 LitSearch 语料导入知识库。
-- **`tools/`** 放测评实现、仓库工具和测试。 [litsearch.py](tools/litsearch.py) 负责 LitSearch 索引、检索和评分，[import_knowledge.py](tools/import_knowledge.py) 保留知识导入的命令行入口，[qwen2_5_vl_tools.jinja](tools/qwen2_5_vl_tools.jinja) 是本地 Qwen 的工具调用模板，[git_workflow.py](tools/git_workflow.py) 管理受控 Git 操作，`test_*.py` 放测试。
-- **`docs/`** 放 [LitSearch 测评](docs/litsearch.md)、[本地 Qwen 启动](docs/local-qwen.md) 和 [Git 协作约定](docs/git-workflow.md) 的文档。
-- **`.litsearch/`** 是默认的 LitSearch 数据目录，**`.rag/`** 是默认的本地知识库目录。
+```text
+.
+├── main.py                        # 终端对话入口
+├── eval_litsearch.py              # LitSearch 测评入口
+├── config.yaml                    # 模型、工具和 RAG 配置
+├── requirements.txt               # Python 依赖清单
+├── utils/                         # 智能体运行代码
+│   ├── agent.py                   # 工具调用与对话历史
+│   ├── config.py                  # 配置与环境变量读取
+│   ├── llm.py                     # 模型接口与流式响应
+│   ├── reasoning.py               # 思路摘要解析
+│   ├── terminal.py                # 终端对话渲染
+│   └── tools/                     # 搜索、原文读取和知识库工具
+│       ├── arxiv.py               # arXiv 论文搜索
+│       ├── arxiv_fulltext.py      # 按版本读取论文原文
+│       ├── current_time.py        # 当前时间与时区换算
+│       ├── google.py              # Google 网页与新闻搜索
+│       ├── rag.py                 # 三级知识检索与按需入库
+│       ├── knowledge.py           # SQLite 存储与索引
+│       ├── chunking.py            # 递归切片与来源定位
+│       ├── retrieval.py           # 检索式构造、向量生成与重排
+│       └── import_knowledge.py    # 导入 JSONL 或 LitSearch 语料
+├── tools/                         # 测评、仓库工具和测试
+│   ├── litsearch.py               # 数据准备、检索与评分
+│   ├── import_knowledge.py        # 知识导入命令兼容入口
+│   ├── qwen2_5_vl_tools.jinja     # 本地 Qwen 工具调用模板
+│   ├── git_workflow.py            # 受控 Git 操作
+│   └── test_*.py                  # 单元测试
+├── docs/                          # 测评、本地部署和协作说明
+├── .litsearch/                    # 默认测评数据目录
+└── .rag/                          # 默认本地知识库目录
+```
 
 ## 根目录脚本
 
@@ -49,7 +61,7 @@ python main.py "找几篇关于零样本稠密检索的论文"
 
 ### `eval_litsearch.py`
 
-在本地 LitSearch 语料上测评论文检索，将评分摘要输出到终端。运行前按 [LitSearch 测评文档](docs/litsearch.md) 准备数据。
+测评论文检索并在终端输出评分摘要。脚本会自动检查并下载缺失的 LitSearch 数据，默认保存在 `.litsearch/`。测评方式见 [LitSearch 测评文档](docs/litsearch.md)。
 
 ```bash
 python eval_litsearch.py --mode bm25 --limit 10
@@ -59,7 +71,7 @@ python eval_litsearch.py --mode agent --max-searches 5 --limit 10 --output .lits
 | 参数 | 说明 |
 | --- | --- |
 | `--mode {agent,single-step,bm25}` | `agent` 运行完整工具调用循环，`single-step` 使用单步模型检索基线，`bm25` 按原始问题做本地关键词检索。默认 `agent`。 |
-| `--data-dir PATH` | LitSearch 数据目录，须包含 `query/` 和 `corpus_clean/`，默认 `.litsearch/`。 |
+| `--data-dir PATH` | LitSearch 数据目录，默认 `.litsearch/`。脚本会自动将缺失文件下载到该目录。 |
 | `--max-searches N` | `agent` 模式每题的检索工具调用上限，默认 5。 |
 | `--limit N` | 只评测数据集前 N 道问题，省略时评测全部。 |
 | `--output PATH` | 将包含逐题结果的 JSON 报告写到指定路径。 |

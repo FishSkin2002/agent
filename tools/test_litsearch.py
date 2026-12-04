@@ -2,10 +2,85 @@ import json
 import sqlite3
 import unittest
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from tools.litsearch import Query, evaluate
+from tools.litsearch import (
+    CORPUS_FILES, DATASET, DATASET_REVISION, QUERY_FILE, Query, evaluate, prepare_litsearch_data,
+)
 from utils.config import Config, RetrievalOptions
+
+
+class LitSearchDatasetTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.data_dir = Path(temporary.name) / "custom-data"
+
+    def put_file(self, name, contents=b"fixture"):
+        path = self.data_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+        return path
+
+    def test_complete_dataset_does_not_contact_hugging_face(self):
+        self.put_file(QUERY_FILE)
+        expected = [self.put_file(name) for name in CORPUS_FILES]
+        with patch("huggingface_hub.snapshot_download") as download:
+            self.assertEqual(prepare_litsearch_data(self.data_dir), expected)
+            download.assert_not_called()
+
+    def test_first_run_downloads_pinned_query_and_corpus(self):
+        def download_files(**arguments):
+            for name in arguments["allow_patterns"]:
+                self.put_file(name)
+
+        with patch("huggingface_hub.snapshot_download", side_effect=download_files) as download:
+            self.assertEqual(prepare_litsearch_data(self.data_dir), [self.data_dir / name for name in CORPUS_FILES])
+        download.assert_called_once_with(
+            repo_id=DATASET, repo_type="dataset", revision=DATASET_REVISION,
+            local_dir=self.data_dir, allow_patterns=[QUERY_FILE, *CORPUS_FILES],
+        )
+
+    def test_partial_dataset_downloads_only_missing_or_empty_files(self):
+        self.put_file(QUERY_FILE)
+        for name in CORPUS_FILES[:-2]:
+            self.put_file(name, b"existing")
+        self.put_file(CORPUS_FILES[-2], b"")
+
+        def download_files(**arguments):
+            for name in arguments["allow_patterns"]:
+                self.put_file(name)
+
+        with patch("huggingface_hub.snapshot_download", side_effect=download_files) as download:
+            prepare_litsearch_data(self.data_dir)
+            prepare_litsearch_data(self.data_dir)
+
+        self.assertEqual(download.call_count, 1)
+        self.assertEqual(download.call_args.kwargs["allow_patterns"], list(CORPUS_FILES[-2:]))
+        self.assertEqual((self.data_dir / CORPUS_FILES[0]).read_bytes(), b"existing")
+
+    def test_complete_local_corpus_with_different_shards_is_reused(self):
+        import pyarrow as pa
+        from pyarrow.parquet import write_table
+
+        self.put_file(QUERY_FILE)
+        shard = self.put_file("corpus_clean/full-00000-of-00001.parquet")
+        write_table(pa.table({"corpusid": [123]}), shard)
+        with patch("tools.litsearch.PAPER_COUNT", 1), patch("huggingface_hub.snapshot_download") as download:
+            self.assertEqual(prepare_litsearch_data(self.data_dir), [shard])
+            download.assert_not_called()
+
+    def test_network_failure_reports_download_error(self):
+        with patch("huggingface_hub.snapshot_download", side_effect=OSError("network unavailable")):
+            with self.assertRaisesRegex(ValueError, "无法从 Hugging Face 下载 LitSearch"):
+                prepare_litsearch_data(self.data_dir)
+
+    def test_download_that_leaves_files_missing_fails_before_indexing(self):
+        with patch("huggingface_hub.snapshot_download"):
+            with self.assertRaisesRegex(ValueError, QUERY_FILE):
+                prepare_litsearch_data(self.data_dir)
 
 
 class LitSearchTests(unittest.TestCase):

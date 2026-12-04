@@ -17,6 +17,9 @@ from utils.tools.retrieval import EMBEDDING_MODEL, EmbeddingError, build_search_
 
 
 DATASET = "princeton-nlp/LitSearch"
+DATASET_REVISION = "ff5596f547f65a3f097c2b31dc8200ad6c4f1f5b"
+QUERY_FILE = "query/full-00000-of-00001.parquet"
+CORPUS_FILES = tuple(f"corpus_clean/full-{index:05d}-of-00006.parquet" for index in range(6))
 QUERY_COUNT = 597
 PAPER_COUNT = 64_183
 CUTOFFS = (5, 20)
@@ -53,16 +56,78 @@ class SearchResult:
         return [paper_id for paper_id, _, _ in self.papers]
 
 
-def load_litsearch(directory: Path, db: sqlite3.Connection) -> tuple[list[Query], int]:
+def _has_data(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except FileNotFoundError:
+        return False
+
+
+def _complete_local_corpus(directory: Path, pinned: list[Path]) -> list[Path]:
+    # A user-provided directory may contain the same corpus with a different shard layout.
+    candidates = sorted(path for path in (directory / "corpus_clean").glob("full-*.parquet") if _has_data(path))
+    if not set(candidates).difference(pinned):
+        return []
+    try:
+        from pyarrow.parquet import read_metadata
+    except ImportError as error:
+        raise ValueError("读取 LitSearch 需要 PyArrow，请安装 requirements.txt 中的依赖。") from error
+    try:
+        count = sum(read_metadata(path).num_rows for path in candidates)
+    except (OSError, ValueError):
+        return []
+    return candidates if count == PAPER_COUNT else []
+
+
+def prepare_litsearch_data(directory: Path) -> list[Path]:
+    """Complete the local dataset from the pinned revision and return its corpus shards."""
+    corpus_files = [directory / name for name in CORPUS_FILES]
+    missing = [name for name in CORPUS_FILES if not _has_data(directory / name)]
+    if missing and (local := _complete_local_corpus(directory, corpus_files)):
+        missing = []
+        corpus_files = local
+    if not _has_data(directory / QUERY_FILE):
+        missing.insert(0, QUERY_FILE)
+    if not missing:
+        return corpus_files
+
+    try:
+        from huggingface_hub import snapshot_download
+        from httpx import HTTPError
+    except ImportError as error:
+        raise ValueError("自动下载 LitSearch 需要 huggingface-hub，请安装 requirements.txt 中的依赖。") from error
+    print(f"正在下载 LitSearch 缺失的 {len(missing)} 个文件到 {directory}…", file=sys.stderr, flush=True)
+    try:
+        snapshot_download(
+            repo_id=DATASET,
+            repo_type="dataset",
+            revision=DATASET_REVISION,
+            local_dir=directory,
+            allow_patterns=missing,
+        )
+    except (OSError, HTTPError, RuntimeError) as error:
+        raise ValueError(
+            f"无法从 Hugging Face 下载 LitSearch 到 {directory}。请检查网络和目录权限后重试。"
+        ) from error
+    remaining = [name for name in missing if not _has_data(directory / name)]
+    if remaining:
+        raise ValueError(f"LitSearch 下载后仍缺少文件：{', '.join(remaining)}。")
+    return corpus_files
+
+
+def load_litsearch(
+    directory: Path, db: sqlite3.Connection, *, corpus_files: Sequence[Path] | None = None,
+) -> tuple[list[Query], int]:
     try:
         from pyarrow.parquet import ParquetFile, read_table
     except ImportError as error:
         raise ValueError("读取 LitSearch 需要 PyArrow，请按 docs/litsearch.md 安装依赖。") from error
 
-    query_file = directory / "query/full-00000-of-00001.parquet"
-    corpus_files = sorted((directory / "corpus_clean").glob("full-*.parquet"))
+    query_file = directory / QUERY_FILE
+    if corpus_files is None:
+        corpus_files = sorted((directory / "corpus_clean").glob("full-*.parquet"))
     if not query_file.is_file() or not corpus_files:
-        raise ValueError(f"{directory} 缺少 LitSearch 的 query 或 corpus_clean，请按 docs/litsearch.md 准备数据。")
+        raise ValueError(f"{directory} 缺少 LitSearch 的 query 或 corpus_clean 文件。")
 
     rows = read_table(query_file, columns=["query", "specificity", "corpusids"]).to_pylist()
     if len(rows) != QUERY_COUNT:

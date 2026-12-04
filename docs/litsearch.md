@@ -2,14 +2,7 @@
 
 测评使用 LitSearch `full` split 的 597 道问题和 `corpus_clean` 的 64,183 篇论文。SQLite FTS5 在本地索引论文标题和摘要，每次检索最多返回 20 篇。测评环境需要启用 SQLite FTS5，并安装项目依赖中的 PyArrow。 [LitSearch 数据集](https://huggingface.co/datasets/princeton-nlp/LitSearch) · [LitSearch 论文](https://aclanthology.org/2024.emnlp-main.840/)
 
-在项目根目录运行以下命令准备数据。固定版本的查询和语料约需 1.26 GB。本地已有这两个配置的 Parquet 文件时，可用 `--data-dir` 指定包含 `query/` 和 `corpus_clean/` 的目录。 [固定数据版本](https://huggingface.co/datasets/princeton-nlp/LitSearch/tree/ff5596f547f65a3f097c2b31dc8200ad6c4f1f5b)
-
-```bash
-python -m pip install 'pyarrow>=16'
-hf download princeton-nlp/LitSearch \
-  query/full-00000-of-00001.parquet corpus_clean/full-0000{0..5}-of-00006.parquet \
-  --repo-type dataset --revision ff5596f547f65a3f097c2b31dc8200ad6c4f1f5b --local-dir .litsearch
-```
+在项目根目录运行以下任意一条测评命令。脚本会在建索引前检查本地文件，从 Hugging Face 下载缺失的固定版本文件，完整数据约 1.26 GB。默认下载到 `.litsearch/`，也可以用 `--data-dir` 指定目录。完整的本地数据会直接复用。 [固定数据版本](https://huggingface.co/datasets/princeton-nlp/LitSearch/tree/ff5596f547f65a3f097c2b31dc8200ad6c4f1f5b)
 
 ```bash
 python eval_litsearch.py --mode bm25 --limit 10

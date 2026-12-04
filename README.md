@@ -34,7 +34,8 @@ Google 检索可独立使用。启用 RAG 的通用知识库后，可以按需�
 │   │   ├── google.py              # Google 网页与新闻搜索
 │   │   ├── local_file.py          # 读取用户指定的本地文件
 │   │   ├── retrieval.py           # 检索式构造、向量生成与重排
-│   │   └── rag.py                 # 知识库工具入口
+│   │   ├── rag.py                 # 知识库工具入口
+│   │   └── task_knowledge.py      # 研究笔记的保留、释放和结束
 │   └── rag/                       # 三类知识库的实现
 │       ├── service.py             # 独立检索、论文关联与按需入库
 │       ├── knowledge.py           # 通用知识与论文标题摘要的 SQLite 存储和 BM25
@@ -51,6 +52,8 @@ Google 检索可独立使用。启用 RAG 的通用知识库后，可以按需�
 ### `main.py`
 
 在终端启动论文检索智能体。直接运行会读取 `configs/default.yaml` 并进入多轮对话，输入 `/exit` 或按 `Ctrl+D` 退出。可以复制默认配置为 `configs/local.yaml`，修改模型、工具或 RAG 设置，再通过 `--config` 选择。配置中的相对 `rag.db_path` 以项目根目录为基准。
+
+`context_management.rag_knowledge` 默认为 `true`，检索知识库可用时生效。原始召回只用于当前轮，提问、回答及回答中的引用保留在对话历史。持续研究时，智能体可以保留或释放带出处的笔记。明确告知智能体结束研究，笔记会在收尾回答完成后清空。输入 `/end-task` 可立即清空笔记并继续对话。设为 `false` 时，RAG 工具结果按原方式进入对话历史。
 
 ```bash
 python main.py

@@ -54,6 +54,11 @@ class RagConfig:
 
 
 @dataclass(frozen=True)
+class ContextManagementConfig:
+    rag_knowledge: bool = True
+
+
+@dataclass(frozen=True)
 class Config:
     arxiv_enabled: bool = False
     retrieval: RetrievalOptions = RetrievalOptions()
@@ -62,15 +67,16 @@ class Config:
     rag: RagConfig = RagConfig()
     arxiv_fulltext_enabled: bool = False
     google_search_enabled: bool = False
+    context_management: ContextManagementConfig = ContextManagementConfig()
 
 
-def _read_switches(config: dict, section: str, names: tuple[str, ...]) -> dict[str, bool]:
+def _read_switches(config: dict, section: str, names: tuple[str, ...], *, default: bool = False) -> dict[str, bool]:
     switches = config.get(section, {})
     if not isinstance(switches, dict):
         raise ConfigError(f"{section} 必须是一个映射。")
     result = {}
     for name in names:
-        enabled = switches.get(name, False)
+        enabled = switches.get(name, default)
         if not isinstance(enabled, bool):
             raise ConfigError(f"{section}.{name} 必须是 true 或 false。")
         result[name] = enabled
@@ -159,6 +165,9 @@ def _parse_config(config: object) -> Config:
     tools = _read_switches(config, "tools", ("arxiv", "current_time", "arxiv_fulltext", "google_search"))
     retrieval = _read_switches(config, "retrieval", ("rewrite", "expand", "hyde"))
     rag = _read_rag(config)
+    context_management = ContextManagementConfig(**_read_switches(
+        config, "context_management", ("rag_knowledge",), default=ContextManagementConfig().rag_knowledge,
+    ))
     if "arxiv_fulltext" not in config.get("tools", {}):
         tools["arxiv_fulltext"] = _read_switches(config, "rag", ("arxiv_fulltext",))["arxiv_fulltext"]
     if "google_search" not in config.get("tools", {}):
@@ -167,7 +176,7 @@ def _parse_config(config: object) -> Config:
     return Config(
         arxiv_enabled=tools["arxiv"], retrieval=RetrievalOptions(**retrieval), model=_read_model(config),
         current_time_enabled=tools["current_time"], rag=rag, arxiv_fulltext_enabled=tools["arxiv_fulltext"],
-        google_search_enabled=tools["google_search"],
+        google_search_enabled=tools["google_search"], context_management=context_management,
     )
 
 

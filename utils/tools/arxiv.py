@@ -271,7 +271,7 @@ def iter_arxiv_search(
             notes.append(f"{error} 已按 arXiv 检索顺序返回。")
         else:
             papers = [papers[index] for index in order]
-            steps.append("bge_rerank")
+            steps.append("hyde_rerank")
 
     result: JsonObject = {"papers": papers[:max_results], "retrieval_steps": steps}
     if notes:

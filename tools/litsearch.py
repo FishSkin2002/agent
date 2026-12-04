@@ -184,7 +184,7 @@ def _retrieve(
             note = f"{error} 已按 BM25 顺序计分。"
         else:
             papers = [papers[index] for index in order]
-            steps += ("bge_rerank",)
+            steps += ("hyde_rerank",)
     return SearchResult([paper_id for paper_id, _, _ in papers], steps=steps, note=note)
 
 

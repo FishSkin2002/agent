@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -6,6 +7,7 @@ import yaml
 
 
 CONFIG_FILE = Path(__file__).resolve().parents[1] / "config.yaml"
+ENV_FILE = CONFIG_FILE.with_name(".env")
 DEEPSEEK_MODEL = "deepseek-flash"
 QWEN_INSTRUCT_MODELS = (
     "Qwen3-VL-2B-Instruct",
@@ -93,3 +95,24 @@ def load_config() -> Config:
     return Config(
         arxiv_enabled=tools["arxiv"], retrieval=RetrievalOptions(**retrieval), model=_read_model(config)
     )
+
+
+def read_env(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if value:
+        return value
+
+    try:
+        lines = ENV_FILE.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeError) as error:
+        raise ConfigError("无法读取项目根目录的 .env。") from error
+
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if separator and key.strip() == name:
+            value = value.strip().strip("'\"")
+            if value:
+                return value
+    return ""

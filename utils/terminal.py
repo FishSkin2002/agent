@@ -41,8 +41,10 @@ def print_message_header(role: str, *, context: tuple[int | None, int | None] | 
     header = Text()
     header.append(f" {role} ", style=f"bold black on {background}")
     if context is not None:
-        used, limit = (f"{value:,}" if value is not None else "未知" for value in context)
-        header.append(f"  下轮已有输入 {used} / {limit} tokens", style="dim")
+        used, limit = context
+        percent = f"{used / limit:.0%} " if used is not None and limit is not None and limit > 0 else ""
+        used_text, limit_text = (f"{value:,}" if value is not None else "未知" for value in context)
+        header.append(f"  当前上下文占用 {percent}{used_text} / {limit_text} tokens", style="dim")
     console.print(header)
 
 

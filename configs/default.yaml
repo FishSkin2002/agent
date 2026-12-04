@@ -23,6 +23,9 @@ rag:
     general_recheck_hours: 2160
     paper_recheck_hours: 24
 
+context_management:
+  rag_knowledge: true  # 仅在 RAG 可用时生效，支持临时召回和任务内笔记
+
 retrieval:
   rewrite: true  # 提示模型在调用工具前改写英文检索词
   expand: true   # 提示模型在调用工具前补充同义词、缩写和相关术语

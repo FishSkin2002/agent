@@ -10,6 +10,7 @@ from utils.tools.local_file import mentioned_local_files
 
 def _chat(config: Config) -> int:
     messages: list[JsonObject] = []
+    retained_knowledge: dict[str, JsonObject] = {}
     used: int | None = 0
     limit = context_window(config.model)
 
@@ -18,6 +19,8 @@ def _chat(config: Config) -> int:
         used = tokens
 
     print("输入 /exit 或按 Ctrl+D 退出。")
+    if config.rag.enabled and config.context_management.rag_knowledge:
+        print("输入 /end-task 结束当前研究并清空保留的证据。")
     while True:
         print_message_header("用户", context=(used, limit))
         try:
@@ -29,6 +32,10 @@ def _chat(config: Config) -> int:
             return 0
         if prompt == "/exit":
             return 0
+        if prompt == "/end-task":
+            retained_knowledge.clear()
+            print("已清空当前研究任务保留的证据。")
+            continue
 
         user_message = {"role": "user", "content": prompt}
         request_messages = [*messages, user_message]
@@ -42,6 +49,7 @@ def _chat(config: Config) -> int:
                 google_search_enabled=config.google_search_enabled,
                 local_files=mentioned_local_files(prompt),
                 on_context_usage=update_context_usage,
+                context_management=config.context_management, retained_knowledge=retained_knowledge,
             )
             print_reply(reply)
         except ModelError as error:
@@ -75,6 +83,7 @@ def main() -> int:
             arxiv_fulltext_enabled=config.arxiv_fulltext_enabled,
             google_search_enabled=config.google_search_enabled,
             local_files=mentioned_local_files(prompt),
+            context_management=config.context_management,
         )
         print_reply(reply)
     except (ConfigError, ModelError) as error:

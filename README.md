@@ -14,7 +14,7 @@ python -m pip install -r requirements.txt
 .
 ├── main.py                        # 终端对话入口
 ├── eval_litsearch.py              # LitSearch 测评入口
-├── config.yaml                    # 模型、工具和 RAG 配置
+├── config.yaml                    # Agent 配置
 ├── requirements.txt               # Python 依赖清单
 ├── utils/                         # 智能体运行代码
 │   ├── agent.py                   # 工具调用与对话历史
@@ -32,13 +32,8 @@ python -m pip install -r requirements.txt
 │       ├── chunking.py            # 递归切片与来源定位
 │       ├── retrieval.py           # 检索式构造、向量生成与重排
 │       └── import_knowledge.py    # 导入 JSONL 或 LitSearch 语料
-├── tools/                         # 测评、仓库工具和测试
-│   ├── litsearch.py               # 数据准备、检索与评分
-│   ├── import_knowledge.py        # 知识导入命令兼容入口
-│   ├── qwen2_5_vl_tools.jinja     # 本地 Qwen 工具调用模板
-│   ├── git_workflow.py            # 受控 Git 操作
-│   └── test_*.py                  # 单元测试
-├── docs/                          # 测评、本地部署和协作说明
+├── tools/                         # 仓库工具与测试
+├── docs/                          # 项目文档
 ├── .litsearch/                    # 默认测评数据目录
 └── .rag/                          # 默认本地知识库目录
 ```

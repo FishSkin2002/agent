@@ -5,6 +5,7 @@ from utils.agent import stream_turn
 from utils.config import Config, ConfigError, load_config
 from utils.llm import JsonObject, ModelError, context_window
 from utils.terminal import print_message_header, print_reply
+from utils.tools.local_file import mentioned_local_files
 
 
 def _chat(config: Config) -> int:
@@ -38,6 +39,7 @@ def _chat(config: Config) -> int:
                 retrieval=config.retrieval, model=config.model,
                 current_time_enabled=config.current_time_enabled, rag=config.rag,
                 arxiv_fulltext_enabled=config.arxiv_fulltext_enabled,
+                local_files=mentioned_local_files(prompt),
                 on_context_usage=update_context_usage,
             )
             print_reply(reply)
@@ -69,6 +71,7 @@ def main() -> int:
             retrieval=config.retrieval, model=config.model,
             current_time_enabled=config.current_time_enabled, rag=config.rag,
             arxiv_fulltext_enabled=config.arxiv_fulltext_enabled,
+            local_files=mentioned_local_files(prompt),
         )
         print_reply(reply)
     except (ConfigError, ModelError) as error:

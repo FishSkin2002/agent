@@ -82,7 +82,7 @@ def read_local_file(
     if type(save_to_kb) is not bool:
         raise ValueError("save_to_kb 必须是布尔值。")
     if save_to_kb and not (options.enabled and options.general):
-        raise ValueError("保存本地文件需要启用 RAG 的通用知识库。")
+        raise ValueError("保存本地文件需要开启通用知识库。")
 
     try:
         local_path = Path(path).expanduser()
@@ -99,7 +99,7 @@ def read_local_file(
         "saved": save_to_kb,
     }
     if save_to_kb:
-        from .rag import save_local_document
+        from ..rag.service import save_local_document
 
         result["document_id"] = save_local_document(local_path, passages, options=options)
     return result

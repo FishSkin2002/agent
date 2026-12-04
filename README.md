@@ -13,7 +13,6 @@ python -m pip install -r requirements.txt
 ```text
 .
 ├── main.py                        # 终端对话入口
-├── eval_litsearch.py              # LitSearch 测评入口
 ├── config.yaml                    # Agent 配置
 ├── requirements.txt               # Python 依赖清单
 ├── utils/                         # 智能体运行代码
@@ -35,10 +34,9 @@ python -m pip install -r requirements.txt
 │       ├── service.py             # 独立检索、论文关联与按需入库
 │       ├── knowledge.py           # SQLite 存储、BM25 与向量检索
 │       ├── chunking.py            # 递归切片与来源定位
-│       └── import_knowledge.py    # 导入 JSONL 或 LitSearch 语料
+│       └── import_knowledge.py    # 从 JSONL 导入通用资料
 ├── tools/                         # 仓库工具与测试
 ├── docs/                          # 项目文档
-├── .litsearch/                    # 默认测评数据目录
 └── .rag/                          # 默认本地知识库目录
 ```
 
@@ -55,21 +53,4 @@ python main.py
 | 参数 | 填写 | 说明 |
 | --- | --- | --- |
 | `prompt` | 可选 | 单轮问题，回答后退出。例如 `python main.py "找几篇关于零样本稠密检索的论文"`。 |
-| `-h`、`--help` | 可选 | 显示命令行帮助。 |
-
-### `eval_litsearch.py`
-
-直接运行会自动补齐 `.litsearch/` 中缺失的数据，使用 [config.yaml](config.yaml) 中配置的模型完成全量测评，并在终端输出评分摘要。测评方式见 [LitSearch 测评文档](docs/litsearch.md)。
-
-```bash
-python eval_litsearch.py
-```
-
-| 参数 | 填写 | 说明 |
-| --- | --- | --- |
-| `--mode {agent,bm25}` | 默认 `agent` | `agent` 运行完整工具调用循环。`bm25` 按原始问题做本地关键词检索。 |
-| `--data-dir PATH` | 默认 `.litsearch/` | LitSearch 数据目录。脚本将缺失文件下载到该目录。 |
-| `--max-searches N` | 默认 `5` | `agent` 模式每题的检索上限，须为正整数。 |
-| `--limit N` | 可选 | 只评测数据集前 N 道问题，N 须为正整数。 |
-| `--output PATH` | 可选 | 将包含逐题结果的 JSON 报告写到指定路径。 |
 | `-h`、`--help` | 可选 | 显示命令行帮助。 |

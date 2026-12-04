@@ -122,11 +122,11 @@ class KnowledgeCollectionTests(unittest.TestCase):
     def test_global_semantic_search_needs_no_metadata_collection_or_paper_id(self):
         options = replace(self.options, general=False, paper_metadata=False)
         self.seed(
-            Document("litsearch:1", "paper", "Solar fuel", "Making fuel from sunlight.", published_at="2026-01-01"),
+            Document("paper:1", "paper", "Solar fuel", "Making fuel from sunlight.", published_at="2026-01-01"),
             [Passage("The device binds carbon using sunlight.")], [[1.0, 0.0]],
         )
         self.seed(
-            Document("litsearch:2", "paper", "Unrelated index", "An example of keyword matching.", published_at="2025-01-01"),
+            Document("paper:2", "paper", "Unrelated index", "An example of keyword matching.", published_at="2025-01-01"),
             [Passage("光合作用装置")], [[0.0, 1.0]],
         )
         self.seed(
@@ -144,18 +144,18 @@ class KnowledgeCollectionTests(unittest.TestCase):
             )
             global_response = search_knowledge("paper_fulltext", "光合作用装置", options=options, max_results=1)
             scoped = search_knowledge(
-                "paper_fulltext", "光合作用装置", options=options, paper_ids=["litsearch:2"], max_results=1,
+                "paper_fulltext", "光合作用装置", options=options, paper_ids=["paper:2"], max_results=1,
             )
         self.assertEqual(embed.call_count, 3)
         self.assertEqual(response["retrieval"], "semantic")
-        self.assertEqual(response["results"][0]["id"], "litsearch:1")
+        self.assertEqual(response["results"][0]["id"], "paper:1")
         self.assertEqual(global_response["results"][0]["title"], "Solar fuel")
         self.assertEqual(global_response["results"][0]["abstract"], "Making fuel from sunlight.")
-        self.assertEqual(scoped["results"][0]["id"], "litsearch:2")
+        self.assertEqual(scoped["results"][0]["id"], "paper:2")
 
     def test_general_and_paper_metadata_use_bm25_directly(self):
         self.seed(Document("general:1", "general", "Kitchen guide", "Bread proofing techniques."))
-        self.seed(Document("litsearch:1", "paper", "Retrieval metrics", "A paper about ranking."))
+        self.seed(Document("paper:1", "paper", "Retrieval metrics", "A paper about ranking."))
         with patch("utils.rag.service.embed_texts") as embed:
             general = search_knowledge(
                 "general", "proofing", options=replace(self.options, paper_metadata=False, paper_fulltext=False),
@@ -200,22 +200,22 @@ class KnowledgeCollectionTests(unittest.TestCase):
 
     def test_global_fulltext_uses_bm25_for_unembedded_content_or_provider_failure(self):
         self.seed(
-            Document("litsearch:1", "paper", "First paper", "First abstract."),
+            Document("paper:1", "paper", "First paper", "First abstract."),
             [Passage("Pressure value was 14.")],
         )
         with patch("utils.rag.service.embed_texts") as embed:
             result = search_knowledge("paper_fulltext", "pressure", options=self.options)
         embed.assert_not_called()
         self.assertEqual(result["retrieval"], "bm25")
-        self.assertEqual(result["results"][0]["id"], "litsearch:1")
+        self.assertEqual(result["results"][0]["id"], "paper:1")
         self.seed(
-            Document("litsearch:2", "paper", "Second paper", "Second abstract."),
+            Document("paper:2", "paper", "Second paper", "Second abstract."),
             [Passage("Unrelated sentence.")], [[1.0, 0.0]],
         )
         with patch("utils.rag.service.embed_texts", side_effect=EmbeddingError("provider unavailable")):
             result = search_knowledge("paper_fulltext", "pressure", options=self.options)
         self.assertEqual(result["retrieval"], "bm25")
-        self.assertEqual(result["results"][0]["id"], "litsearch:1")
+        self.assertEqual(result["results"][0]["id"], "paper:1")
         self.assertIn("关键词检索", result["note"])
 
 

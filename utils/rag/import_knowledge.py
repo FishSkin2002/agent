@@ -49,56 +49,15 @@ def import_general(path: Path, db: sqlite3.Connection) -> int:
     return count
 
 
-def import_litsearch(directory: Path, db: sqlite3.Connection, *, limit: int | None = None, fulltext: bool = False) -> int:
-    from pyarrow.parquet import ParquetFile
-
-    shards = sorted((directory / "corpus_clean").glob("full-*.parquet"))
-    if not shards:
-        raise ValueError("未找到 LitSearch corpus_clean/full-*.parquet。")
-    fields = ["corpusid", "title", "abstract"] + (["full_paper"] if fulltext else [])
-    count = 0
-    with db:
-        for path in shards:
-            for batch in ParquetFile(path).iter_batches(batch_size=128, columns=fields):
-                for record in batch.to_pylist():
-                    identifier = f"litsearch:{record['corpusid']}"
-                    title = record["title"] or identifier
-                    document = Document(
-                        id=identifier,
-                        kind="paper",
-                        title=title,
-                        summary=record["abstract"] or "",
-                        metadata={"source": "LitSearch", "corpus_id": record["corpusid"]},
-                    )
-                    body = record.get("full_paper") or ""
-                    chunks = split_passages([Passage(body)]) if body.strip() else None
-                    save_document(db, document, chunks)
-                    count += 1
-                    if limit is not None and count >= limit:
-                        return count
-    return count
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description="导入通用资料或 LitSearch 到本地知识库。")
-    sources = parser.add_mutually_exclusive_group(required=True)
-    sources.add_argument("--general-jsonl", type=Path)
-    sources.add_argument("--litsearch-dir", type=Path)
-    parser.add_argument("--limit", type=int, help="限制导入的 LitSearch 论文数。")
-    parser.add_argument("--fulltext", action="store_true", help="建立 LitSearch 正文的本地关键词索引。")
+    parser = argparse.ArgumentParser(description="导入 JSONL 格式的通用资料到本地知识库。")
+    parser.add_argument("--general-jsonl", type=Path, required=True)
     args = parser.parse_args()
-    if args.limit is not None and args.limit < 1:
-        parser.error("--limit 必须大于零。")
-    if args.general_jsonl is not None and (args.limit is not None or args.fulltext):
-        parser.error("--limit 和 --fulltext 适用于 LitSearch。")
     try:
         config = load_config()
         with open_knowledge(config.rag.db_path, writable=True) as db:
-            if args.general_jsonl is not None:
-                count = import_general(args.general_jsonl, db)
-            else:
-                count = import_litsearch(args.litsearch_dir, db, limit=args.limit, fulltext=args.fulltext)
-    except (ConfigError, ImportError, ValueError, OSError, sqlite3.Error) as error:
+            count = import_general(args.general_jsonl, db)
+    except (ConfigError, ValueError, OSError, sqlite3.Error) as error:
         parser.exit(1, f"{error}\n")
     print(f"已导入 {count} 条知识。")
     return 0

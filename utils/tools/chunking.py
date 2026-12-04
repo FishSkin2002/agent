@@ -1,6 +1,7 @@
 import re
-from dataclasses import dataclass
 from itertools import pairwise
+
+from ..document import Passage
 
 
 CHUNKER_VERSION = "recursive-v1"
@@ -15,14 +16,6 @@ _BOUNDARIES = (
     re.compile(r"(?<=[，、；])|(?<=[,;])\s+"),
     re.compile(r"\s+"),
 )
-
-
-@dataclass(frozen=True)
-class Passage:
-    text: str
-    heading: str = ""
-    locator: str = ""
-    table_header: str = ""
 
 
 def _token_cost(token: re.Match[str]) -> int:

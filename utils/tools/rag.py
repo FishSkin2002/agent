@@ -1,16 +1,19 @@
 import hashlib
 import json
+import os
 import sqlite3
 import time
 from collections import Counter
 from dataclasses import replace
+from pathlib import Path
 from urllib.parse import quote
 
 from ..config import RagConfig
+from ..document import Passage
 from ..llm import JsonObject
 from .arxiv import ArxivSearchError
 from .arxiv_fulltext import READ_ARXIV, FulltextError, get_arxiv_fulltext, parse_arxiv_id, resolve_arxiv_paper, version_info
-from .chunking import CHUNKER_VERSION, Passage, split_passages
+from .chunking import CHUNKER_VERSION, split_passages
 from .current_time import utc_now
 from .google import parse_date, search_google
 from .knowledge import (
@@ -189,6 +192,20 @@ def google_knowledge(
                 row.update(id=identifier, ingested_at=stored["ingested_at"])
     response["saved"] = save_to_kb and bool(response["results"])
     return response
+
+
+def save_local_document(path: Path, passages: list[Passage], *, options: RagConfig) -> str:
+    identifier = "local-file:" + hashlib.sha256(os.fsencode(os.path.abspath(path))).hexdigest()
+    document = Document(
+        id=identifier,
+        kind="general",
+        title=path.name,
+        summary="\n\n".join(passage.text for passage in passages),
+        metadata={"source": "local_file", "evidence_type": "document_text"},
+    )
+    with open_knowledge(options.db_path, writable=True) as db, db:
+        save_document(db, document, split_passages(passages))
+    return identifier
 
 
 def _paper_from_row(row: sqlite3.Row) -> Document:

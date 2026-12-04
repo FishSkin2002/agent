@@ -5,7 +5,8 @@ import sqlite3
 from pathlib import Path
 
 from ..config import ConfigError, load_config
-from .chunking import Passage, split_passages
+from ..document import Passage
+from .chunking import split_passages
 from .google import parse_date
 from .knowledge import Document, open_knowledge, save_document
 

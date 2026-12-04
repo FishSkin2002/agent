@@ -11,6 +11,7 @@ from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, iter_arxiv_
 from .tools.arxiv_fulltext import ARXIV_READ_TOOL, READ_ARXIV, read_arxiv_paper
 from .tools.current_time import CURRENT_TIME, CURRENT_TIME_TOOL, get_current_time
 from .tools.google import GOOGLE_TOOL, SEARCH_GOOGLE, GoogleSearchError
+from .tools.local_file import READ_LOCAL_FILE, local_file_tool
 from .tools.rag import ARXIV_PASSAGES_TOOL, google_knowledge, knowledge_tool, read_arxiv_passages, search_knowledge
 
 
@@ -62,8 +63,10 @@ def _run_tool(function: JsonObject, handler: Callable) -> Generator[Activity, No
     if not isinstance(arguments, dict):
         return {"error": "工具参数必须是 JSON 对象。"}
     name = function["name"]
-    if name == READ_ARXIV:
-        action = "读取并入库" if arguments.get("save_to_kb") is True else "读取原文"
+    if name in {READ_ARXIV, READ_LOCAL_FILE}:
+        action = "读取原文" if name == READ_ARXIV else "读取文件"
+        if arguments.get("save_to_kb") is True:
+            action = "读取并入库"
         yield Activity("tool", f"{name}（{action}）")
     else:
         yield Activity("tool", name)
@@ -88,11 +91,15 @@ def stream_turn(
     current_time_enabled: bool = False,
     rag: RagConfig = RagConfig(),
     arxiv_fulltext_enabled: bool = False,
+    local_files: tuple[str, ...] = (),
     on_context_usage: Callable[[int | None], None] | None = None,
 ) -> Iterator[str | Activity]:
     """流式输出回答和活动，成功结束后保存完整的对话与工具消息。"""
     history = messages.copy()
     configured = _rag_tools(rag)
+    if local_files:
+        file_tool, read_file = local_file_tool(local_files, rag)
+        configured.append((file_tool, read_file, 2 * len(local_files)))
     if arxiv_fulltext_enabled:
         if rag.enabled and rag.paper_fulltext:
             configured.append((ARXIV_PASSAGES_TOOL, partial(read_arxiv_passages, options=rag), 5))

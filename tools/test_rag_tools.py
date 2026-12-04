@@ -9,7 +9,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from utils.config import RagConfig
 from utils.tools.arxiv_fulltext import FulltextError, extract_html, get_arxiv_fulltext, read_arxiv_paper
-from utils.tools.chunking import Passage, estimated_tokens, split_passages
+from utils.document import Passage
+from utils.tools.chunking import estimated_tokens, split_passages
 from utils.tools.current_time import get_current_time
 from utils.tools.google import GoogleSearchError, search_google
 from utils.tools.rag import google_knowledge, read_arxiv_passages, search_knowledge

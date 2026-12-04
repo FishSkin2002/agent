@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from utils.config import RagConfig
-from utils.tools.chunking import Passage
+from utils.document import Passage
 from utils.tools.local_file import local_file_tool, mentioned_local_files, read_local_file
 from utils.tools.rag import search_knowledge
 

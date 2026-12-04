@@ -6,9 +6,9 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from ..document import Passage
 from ..llm import JsonObject
 from .arxiv import ArxivSearchError, Paper, lookup_arxiv_paper
-from .chunking import Passage
 
 
 MAX_DOWNLOAD = 20 * 1024 * 1024

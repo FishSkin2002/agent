@@ -5,9 +5,9 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..config import RagConfig
+from ..document import Passage
 from ..llm import JsonObject
 from .arxiv_fulltext import FulltextError, extract_pdf
-from .chunking import Passage
 
 
 READ_LOCAL_FILE = "read_local_file"

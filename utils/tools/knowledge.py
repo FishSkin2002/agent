@@ -9,8 +9,9 @@ from math import hypot
 from pathlib import Path
 
 from ..config import RagConfig
+from ..document import Passage
 from ..llm import JsonObject
-from .chunking import CHUNKER_VERSION, Passage
+from .chunking import CHUNKER_VERSION
 from .current_time import utc_now
 from .retrieval import EMBEDDING_MODEL
 

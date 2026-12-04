@@ -9,10 +9,11 @@ from pathlib import Path
 from urllib.parse import quote
 
 from ..config import RagConfig
+from ..document import Passage
 from ..llm import JsonObject
 from .arxiv import ArxivSearchError
 from .arxiv_fulltext import READ_ARXIV, FulltextError, get_arxiv_fulltext, parse_arxiv_id, resolve_arxiv_paper, version_info
-from .chunking import CHUNKER_VERSION, Passage, split_passages
+from .chunking import CHUNKER_VERSION, split_passages
 from .current_time import utc_now
 from .google import parse_date, search_google
 from .knowledge import (

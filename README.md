@@ -10,6 +10,8 @@ python -m pip install -r requirements.txt
 
 Google 检索可独立使用。启用 RAG 的通用知识库后，可以按需保存搜索摘要。
 
+使用论文正文知识库时，需要启动 Qdrant 并配置 `DASHSCOPE_API_KEY`。容器启动和 Agent 配置见 [Qdrant 使用说明](docs/qdrant.md)。
+
 ## 项目目录
 
 ```text
@@ -35,12 +37,13 @@ Google 检索可独立使用。启用 RAG 的通用知识库后，可以按需�
 │   │   └── rag.py                 # 知识库工具入口
 │   └── rag/                       # 三类知识库的实现
 │       ├── service.py             # 独立检索、论文关联与按需入库
-│       ├── knowledge.py           # SQLite 存储、BM25 与向量检索
+│       ├── knowledge.py           # 通用知识与论文标题摘要的 SQLite 存储和 BM25
+│       ├── qdrant.py              # 论文正文存储、BM25 与语义召回融合
 │       ├── chunking.py            # 递归切片与来源定位
 │       └── import_knowledge.py    # 从 JSONL 导入通用资料
 ├── tools/                         # 仓库工具与测试
 ├── docs/                          # 项目文档
-└── .rag/                          # 默认本地知识库目录
+└── .rag/                          # 默认 SQLite 知识库目录
 ```
 
 ## 根目录脚本

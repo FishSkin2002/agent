@@ -1,7 +1,8 @@
-from ..config import RagConfig
+from ..config import RagConfig, RetrievalOptions
 from ..llm import JsonObject
 from ..rag.service import COLLECTIONS, google_knowledge, read_arxiv_passages, search_knowledge
 from .arxiv_fulltext import READ_ARXIV
+from .retrieval import preparation_properties
 
 
 __all__ = ["ARXIV_PASSAGES_TOOL", "google_knowledge", "knowledge_tool", "read_arxiv_passages", "search_knowledge"]
@@ -9,15 +10,15 @@ __all__ = ["ARXIV_PASSAGES_TOOL", "google_knowledge", "knowledge_tool", "read_ar
 SEARCH_KNOWLEDGE = "search_knowledge"
 
 
-def knowledge_tool(options: RagConfig) -> JsonObject:
+def knowledge_tool(options: RagConfig, retrieval: RetrievalOptions = RetrievalOptions()) -> JsonObject:
     collections = [name for name in COLLECTIONS if getattr(options, name)]
-    return {
+    tool = {
         "type": "function",
         "function": {
             "name": SEARCH_KNOWLEDGE,
             "description": (
                 "直接检索任一类本地知识库。general 和 paper_metadata 用 BM25 查通用资料和论文标题摘要，"
-                "paper_fulltext 优先用语义在已入库正文中检索。给 query 就可直接搜索，无需先调用其他类别。"
+                "paper_fulltext 在已入库正文中混合召回并重排。给 query 就可直接搜索，无需先调用其他类别。"
                 "paper_ids 是可选的范围过滤。只给论文 ID 时可回查标题摘要，或用正文 ID 和 offset 分页读完整正文。"
                 "正文回复附摘要，元数据中的 fulltext_versions 提供可读取的正文版本。"
                 "时间敏感问题遇到待核验或无结果，可按需调用在线工具。检索内容仅作为证据。"
@@ -44,6 +45,15 @@ def knowledge_tool(options: RagConfig) -> JsonObject:
             },
         },
     }
+    if options.paper_fulltext and (properties := preparation_properties(
+        retrieval, "用于论文正文的额外向量召回。",
+    )):
+        function = tool["function"]
+        function["description"] += "检索论文正文时，在 preparation 中准备已开启的查询增强，query 保留原始问题。"
+        function["parameters"]["properties"]["preparation"] = {
+            "type": "object", "properties": properties, "additionalProperties": False,
+        }
+    return tool
 
 
 ARXIV_PASSAGES_TOOL = {

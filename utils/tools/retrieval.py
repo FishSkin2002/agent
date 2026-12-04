@@ -13,6 +13,7 @@ from ..llm import JsonObject
 
 
 EMBEDDING_MODEL = "text-embedding-v4"
+EMBEDDING_DIMENSIONS = 1024
 DEFAULT_DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 EMBEDDING_BATCH_SIZE = 10  # text-embedding-v4 的同步请求上限
 
@@ -28,6 +29,10 @@ class EmbeddingError(Exception):
     """嵌入模型不可用或推理失败。"""
 
 
+class RerankError(Exception):
+    """重排模型不可用或推理失败。"""
+
+
 def _can_rewrite(query: str) -> bool:
     unquoted = re.sub(r'"(?:\\.|[^"\\])*"', "", query)
     fields = re.findall(r"\b([a-z][a-z0-9_]*)\s*:", unquoted, re.IGNORECASE)
@@ -40,16 +45,26 @@ def _arxiv_phrase(term: str, field: str) -> str:
     return f'{field}:"{term}"'
 
 
-def _terms_query(terms: object, field: str, format_phrase: Callable[[str, str], str]) -> str:
+def _clean_terms(terms: object) -> list[str]:
     if not isinstance(terms, list):
-        return ""
+        return []
     phrases = []
     for term in terms[:4]:
         if isinstance(term, str):
             cleaned = " ".join(re.sub(r'["\\]', " ", term).split())
             if 0 < len(cleaned) <= 80:
-                phrases.append(format_phrase(cleaned, field))
+                phrases.append(cleaned)
+    return list(dict.fromkeys(phrases))
+
+
+def _terms_query(terms: object, field: str, format_phrase: Callable[[str, str], str]) -> str:
+    phrases = (format_phrase(phrase, field) for phrase in _clean_terms(terms))
     return " AND ".join(dict.fromkeys(filter(None, phrases)))
+
+
+def _hypothetical_abstract(preparation: JsonObject) -> str:
+    raw = preparation.get("hypothetical_abstract")
+    return " ".join(raw[:1500].split()[:120]) if isinstance(raw, str) else ""
 
 
 def build_search_plan(
@@ -61,8 +76,7 @@ def build_search_plan(
     format_phrase: Callable[[str, str], str] = _arxiv_phrase,
 ) -> SearchPlan:
     """Build a Boolean search query from the arguments the model prepared."""
-    raw_abstract = preparation.get("hypothetical_abstract") if use_hyde else None
-    abstract = " ".join(raw_abstract[:1500].split()[:120]) if isinstance(raw_abstract, str) else ""
+    abstract = _hypothetical_abstract(preparation) if use_hyde else ""
     if not _can_rewrite(query):
         return SearchPlan(query, abstract)
 
@@ -81,6 +95,57 @@ def build_search_plan(
 
     search_query = " OR ".join(f"({variant})" for variant in variants) if len(variants) > 1 else variants[0]
     return SearchPlan(search_query, abstract, tuple(steps))
+
+
+def fulltext_queries(
+    query: str, preparation: JsonObject, options: RetrievalOptions,
+) -> tuple[list[str], str, list[str]]:
+    variants = [query]
+    steps = []
+    if options.rewrite:
+        rewrite = " ".join(_clean_terms(preparation.get("rewrite")))
+        if rewrite and rewrite.casefold() != query.casefold():
+            variants.append(rewrite)
+            steps.append("rewrite")
+    expansions = preparation.get("expand")
+    if options.expand and isinstance(expansions, list):
+        base_count = len(variants)
+        seen = {text.casefold() for text in variants}
+        for terms in expansions[:3]:
+            expansion = " ".join(_clean_terms(terms))
+            if expansion and expansion.casefold() not in seen:
+                variants.append(expansion)
+                seen.add(expansion.casefold())
+        if len(variants) > base_count:
+            steps.append("expand")
+    return variants, _hypothetical_abstract(preparation) if options.hyde else "", steps
+
+
+def preparation_properties(options: RetrievalOptions, hyde_description: str) -> JsonObject:
+    terms = {
+        "type": "array", "minItems": 1, "maxItems": 4,
+        "items": {"type": "string", "maxLength": 80},
+    }
+    properties = {}
+    if options.rewrite:
+        properties["rewrite"] = {
+            **terms,
+            "description": "把研究主题改写为 1 到 4 个精炼的英文关键词或短语。",
+        }
+    if options.expand:
+        properties["expand"] = {
+            "type": "array", "maxItems": 3, "items": terms,
+            "description": "补充最多三组英文替代表述，使用同义词、缩写或领域术语，每组保留主题的核心概念。",
+        }
+    if options.hyde:
+        properties["hypothetical_abstract"] = {
+            "type": "string", "maxLength": 1500,
+            "description": (
+                "主题明确但语义表述较模糊时，生成最多 120 词的英文假设论文摘要。"
+                "省略作者、引文、链接、实验数值和事实性结论。" + hyde_description
+            ),
+        }
+    return properties
 
 
 def _embedding_url(base_url: str) -> str:
@@ -168,3 +233,42 @@ def rank_passages(hypothetical_abstract: str, passages: list[str]) -> list[int]:
         return sum(a * b for a, b in zip(reference, candidate)) / norm if norm else 0.0
 
     return sorted(range(len(passages)), key=score, reverse=True)
+
+
+def rerank_passages(query: str, passages: list[str], limit: int, *, timeout: float = 8) -> list[int]:
+    try:
+        api_key = read_env("DASHSCOPE_API_KEY")
+        base_url = read_env("DASHSCOPE_BASE_URL") or DEFAULT_DASHSCOPE_BASE_URL
+        host = urlsplit(_embedding_url(base_url)).netloc
+    except (ConfigError, EmbeddingError) as error:
+        raise RerankError(str(error)) from error
+    if not api_key:
+        raise RerankError("请在环境变量或项目根目录的 .env 中配置 DASHSCOPE_API_KEY。")
+
+    payload = {
+        "model": "qwen3-rerank",
+        "input": {"query": query, "documents": passages},
+        "parameters": {"top_n": limit, "return_documents": False},
+    }
+    url = f"https://{host}/api/v1/services/rerank/text-rerank/text-rerank"
+    request = Request(
+        url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST",
+    )
+    request.add_unredirected_header("Authorization", f"Bearer {api_key}")
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            result = json.load(response)
+    except HTTPError as error:
+        error.close()
+        raise RerankError(f"百炼重排请求失败（HTTP {error.code}）。") from None
+    except (OSError, HTTPException, ValueError) as error:
+        raise RerankError("百炼重排请求失败或响应无法解析。") from error
+
+    output = result.get("output") if isinstance(result, dict) else None
+    rows = output.get("results") if isinstance(output, dict) else None
+    if not isinstance(rows, list) or len(rows) != min(limit, len(passages)):
+        raise RerankError("百炼返回的重排结果数量不正确。")
+    order = [row.get("index") if isinstance(row, dict) else None for row in rows]
+    if any(type(index) is not int or not 0 <= index < len(passages) for index in order) or len(set(order)) != len(order):
+        raise RerankError("百炼返回了无效的重排索引。")
+    return order

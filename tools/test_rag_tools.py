@@ -1,22 +1,23 @@
 import json
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
-from utils.config import RagConfig
+from utils.config import RagConfig, RetrievalOptions
 from utils.document import Passage
 from utils.rag.chunking import estimated_tokens, split_passages
-from utils.rag.knowledge import Document, missing_vectors, open_knowledge, save_document, save_vectors
+from utils.rag.knowledge import Document, open_knowledge, save_document
 from utils.tools.arxiv_fulltext import FulltextError, extract_html, get_arxiv_fulltext, read_arxiv_paper
 from utils.tools.current_time import get_current_time
 from utils.tools.google import GoogleSearchError, google_tool, search_google
 from utils.tools.rag import knowledge_tool, read_arxiv_passages, search_knowledge
-from utils.tools.retrieval import EmbeddingError
+from utils.tools.retrieval import EMBEDDING_DIMENSIONS, EmbeddingError, RerankError
 
 
 PAPER = {
@@ -38,6 +39,23 @@ NEWS = {
         "date": "Nov 30, 2026",
     }],
 }
+
+
+def qdrant_reply(result):
+    return BytesIO(json.dumps({"status": "ok", "result": result}).encode())
+
+
+def fulltext_point(text, *, ordinal=0):
+    series = "arxiv:2402.08954"
+    document = Document(series + "v1", "paper", "Paper title", "The first abstract.", series=series, version=1)
+    paper = {**asdict(document), "metadata": json.dumps({"fulltext_url": FULLTEXT[0]}), "ingested_at": "2026-01-01"}
+    return {
+        "id": f"point-{ordinal}",
+        "payload": {
+            "paper": paper, "version_id": document.id, "ordinal": ordinal,
+            "chunker_version": "recursive-v1", "heading": "Results", "locator": "#S4", "text": text,
+        },
+    }
 
 
 class CurrentTimeTests(unittest.TestCase):
@@ -123,47 +141,58 @@ class KnowledgeCollectionTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.options = RagConfig(enabled=True, db_path=Path(temp.name) / "knowledge.sqlite")
 
-    def seed(self, document, chunks=None, vectors=None):
+    def seed(self, document):
         with open_knowledge(self.options.db_path, writable=True) as db, db:
-            checksum = save_document(db, document, chunks)
-            if vectors is not None:
-                rows = missing_vectors(db, document.id)
-                assignments = [(row["id"], vector) for row, vector in zip(rows, vectors, strict=True)]
-                save_vectors(db, document.id, checksum, assignments)
+            save_document(db, document)
 
-    def test_global_semantic_search_needs_no_metadata_collection_or_paper_id(self):
+    def test_hybrid_search_fuses_keywords_and_hyde_before_reranking_original_question(self):
         options = replace(self.options, general=False, paper_metadata=False)
-        self.seed(
-            Document("paper:1", "paper", "Solar fuel", "Making fuel from sunlight.", published_at="2026-01-01"),
-            [Passage("The device binds carbon using sunlight.")], [[1.0, 0.0]],
-        )
-        self.seed(
-            Document("paper:2", "paper", "Unrelated index", "An example of keyword matching.", published_at="2025-01-01"),
-            [Passage("光合作用装置")], [[0.0, 1.0]],
-        )
-        self.seed(
-            Document("general:1", "general", "Private notes", "A similar document"),
-            [Passage("光合作用装置")], [[1.0, 0.0]],
-        )
-        self.assertEqual(
-            knowledge_tool(options)["function"]["parameters"]["properties"]["collection"]["enum"],
-            ["paper_fulltext"],
-        )
-        with patch("utils.rag.service.embed_texts", return_value=[[1.0, 0.0]]) as embed:
+        switches = RetrievalOptions(rewrite=True, expand=True, hyde=True)
+        question = "怎样从阳光制取燃料？"
+        preparation = {
+            "rewrite": ["solar fuel"], "expand": [["carbon fixation"]],
+            "hypothetical_abstract": "The photochemical device converts sunlight into fuel.",
+        }
+        early = fulltext_point("Mention of fuel.", ordinal=0)
+        best = fulltext_point("The device binds carbon using sunlight.", ordinal=1)
+        responses = [{}, {"count": 2}, {"points": [early, best]}]
+        with patch("utils.rag.qdrant.urlopen", side_effect=[qdrant_reply(value) for value in responses]) as api, patch(
+            "utils.rag.service.embed_texts", return_value=[[1.0] * EMBEDDING_DIMENSIONS] * 4,
+        ) as embed, patch("utils.tools.retrieval.read_env", side_effect=lambda name: (
+            "test-key" if name == "DASHSCOPE_API_KEY" else ""
+        )), patch("utils.tools.retrieval.urlopen", return_value=BytesIO(json.dumps({
+            "output": {"results": [{"index": 1}]},
+        }).encode())) as rerank:
             response = search_knowledge(
-                collection="paper_fulltext", query="光合作用装置", published_after="2026-01-01",
-                options=options, max_results=1,
+                "paper_fulltext", question, options=options, retrieval=switches, preparation=preparation,
+                published_after="2026-01-01", max_results=1,
             )
-            global_response = search_knowledge("paper_fulltext", "光合作用装置", options=options, max_results=1)
-            scoped = search_knowledge(
-                "paper_fulltext", "光合作用装置", options=options, paper_ids=["paper:2"], max_results=1,
-            )
-        self.assertEqual(embed.call_count, 3)
-        self.assertEqual(response["retrieval"], "semantic")
-        self.assertEqual(response["results"][0]["id"], "paper:1")
-        self.assertEqual(global_response["results"][0]["title"], "Solar fuel")
-        self.assertEqual(global_response["results"][0]["abstract"], "Making fuel from sunlight.")
-        self.assertEqual(scoped["results"][0]["id"], "paper:2")
+        self.assertEqual(embed.call_args.args[0], [
+            question, "solar fuel", "carbon fixation", preparation["hypothetical_abstract"],
+        ])
+        request = api.call_args.args[0]
+        self.assertTrue(request.full_url.endswith("/points/query"))
+        payload = json.loads(request.data)
+        self.assertEqual(payload["query"], {"fusion": "rrf"})
+        self.assertEqual([leg["query"]["text"] for leg in payload["prefetch"][:3]], [
+            question, "solar fuel", "carbon fixation",
+        ])
+        self.assertEqual(len(payload["prefetch"][3:]), 4)
+        self.assertTrue(all(leg["filter"] == payload["prefetch"][0]["filter"] for leg in payload["prefetch"]))
+        self.assertGreater(payload["limit"], 1)
+        rerank_request = rerank.call_args.args[0]
+        self.assertTrue(rerank_request.full_url.endswith("/services/rerank/text-rerank/text-rerank"))
+        self.assertEqual(json.loads(rerank_request.data)["input"]["query"], question)
+        self.assertEqual(response["retrieval_steps"], ["rewrite", "expand", "hyde_recall", "rrf", "rerank"])
+        self.assertEqual(response["results"][0]["text"], best["payload"]["text"])
+
+    def test_schema_exposes_only_configured_preparation_for_fulltext(self):
+        switches = RetrievalOptions(expand=True, hyde=True)
+        tool = knowledge_tool(self.options, switches)
+        properties = tool["function"]["parameters"]["properties"]
+        self.assertEqual(set(properties["preparation"]["properties"]), {"expand", "hypothetical_abstract"})
+        tool = knowledge_tool(replace(self.options, paper_fulltext=False), switches)
+        self.assertNotIn("preparation", tool["function"]["parameters"]["properties"])
 
     def test_general_and_paper_metadata_use_bm25_directly(self):
         self.seed(Document("general:1", "general", "Kitchen guide", "Bread proofing techniques."))
@@ -182,17 +211,20 @@ class KnowledgeCollectionTests(unittest.TestCase):
 
     def test_metadata_links_all_fulltext_chunks_and_chunks_link_exact_version(self):
         series = "arxiv:2402.08954"
-        self.seed(
-            Document(series + "v1", "paper", "Paper title", "The first abstract.", series=series, version=1),
-            [Passage("first page", locator="#page=1"), Passage("tail " * 400, locator="#page=2")],
-        )
+        self.seed(Document(series + "v1", "paper", "Paper title", "The first abstract.", series=series, version=1))
         self.seed(Document(series + "v2", "paper", "Paper title", "The revised abstract.", series=series, version=2))
-        with patch("utils.rag.service.embed_texts") as embed:
+        facet = {"hits": [{"value": series + "v1", "count": 2}]}
+        scroll = {
+            "points": [fulltext_point("tail " * 400, ordinal=1), fulltext_point("first page", ordinal=0)],
+            "next_page_offset": None,
+        }
+        responses = [{}, facet, {}, facet, scroll, {}, facet, scroll, {}, facet]
+        with patch("utils.rag.qdrant.urlopen", side_effect=[qdrant_reply(value) for value in responses]), patch(
+            "utils.rag.service.embed_texts",
+        ) as embed:
             metadata = search_knowledge("paper_metadata", "paper title", options=self.options)["results"][0]
             version = metadata["fulltext_versions"][0]
-            first = search_knowledge(
-                "paper_fulltext", options=self.options, paper_ids=[version["id"]], max_results=1,
-            )
+            first = search_knowledge("paper_fulltext", options=self.options, paper_ids=[series], max_results=1)
             last = search_knowledge(
                 "paper_fulltext", options=self.options, paper_ids=[version["id"]], max_results=1,
                 offset=first["next_offset"],
@@ -210,25 +242,21 @@ class KnowledgeCollectionTests(unittest.TestCase):
         self.assertEqual(reverse["results"][0]["abstract"], "The first abstract.")
         self.assertEqual(reverse["results"][0]["version"], 1)
 
-    def test_global_fulltext_uses_bm25_for_unembedded_content_or_provider_failure(self):
-        self.seed(
-            Document("paper:1", "paper", "First paper", "First abstract."),
-            [Passage("Pressure value was 14.")],
-        )
-        with patch("utils.rag.service.embed_texts") as embed:
-            result = search_knowledge("paper_fulltext", "pressure", options=self.options)
-        embed.assert_not_called()
+    def test_fulltext_falls_back_to_bm25_and_preserves_recall_order_if_providers_fail(self):
+        responses = [{}, {"count": 1}, {"points": [
+            fulltext_point("Pressure value was 14."), fulltext_point("14 atm.", ordinal=1),
+        ]}]
+        with patch("utils.rag.qdrant.urlopen", side_effect=[qdrant_reply(value) for value in responses]) as api, patch(
+            "utils.rag.service.embed_texts", side_effect=EmbeddingError("provider unavailable"),
+        ), patch("utils.rag.service.rerank_passages", side_effect=RerankError("provider unavailable")):
+            result = search_knowledge("paper_fulltext", "pressure", options=self.options, preparation={
+                "rewrite": ["barometer"], "expand": [["atmosphere"]], "hypothetical_abstract": "A hypothetical result.",
+            })
+        self.assertEqual(json.loads(api.call_args.args[0].data)["using"], "lexical")
         self.assertEqual(result["retrieval"], "bm25")
-        self.assertEqual(result["results"][0]["id"], "paper:1")
-        self.seed(
-            Document("paper:2", "paper", "Second paper", "Second abstract."),
-            [Passage("Unrelated sentence.")], [[1.0, 0.0]],
-        )
-        with patch("utils.rag.service.embed_texts", side_effect=EmbeddingError("provider unavailable")):
-            result = search_knowledge("paper_fulltext", "pressure", options=self.options)
-        self.assertEqual(result["retrieval"], "bm25")
-        self.assertEqual(result["results"][0]["id"], "paper:1")
+        self.assertEqual(result["results"][0]["text"], "Pressure value was 14.")
         self.assertIn("关键词检索", result["note"])
+        self.assertIn("召回排名", result["note"])
 
 
 class StandalonePaperToolTests(unittest.TestCase):
@@ -286,6 +314,15 @@ class PaperToolTests(unittest.TestCase):
         self.assertEqual(result["results"][0]["citation_url"], FULLTEXT[0] + "#S4")
 
     def test_indexing_resumes_and_pinned_version_is_reused(self):
+        factory = patch("utils.rag.service.QdrantFulltext")
+        store = factory.start().return_value
+        self.addCleanup(factory.stop)
+        point = fulltext_point(FULLTEXT[1][0].text)
+        store.missing_vectors.side_effect = [iter([point]), iter([point]), iter([])]
+        store.versions.return_value = {"arxiv:2402.08954v1": 1}
+        store.chunks.return_value = [point["payload"]]
+        store.has_vectors.return_value = False
+        store.search.return_value = [point["payload"]]
         with patch("utils.tools.arxiv_fulltext.lookup_arxiv_paper", return_value=PAPER) as lookup, \
              patch("utils.rag.service.get_arxiv_fulltext", return_value=FULLTEXT) as fetch, \
              patch("utils.rag.service.embed_texts", side_effect=EmbeddingError("provider unavailable")):
@@ -297,7 +334,7 @@ class PaperToolTests(unittest.TestCase):
             embed.assert_not_called()
         self.assertIn("92 percent", result["results"][0]["text"])
         with patch("utils.tools.arxiv_fulltext.lookup_arxiv_paper") as lookup, patch(
-            "utils.rag.service.embed_texts", side_effect=lambda texts, **_: [[1.0, 2.0] for _ in texts],
+            "utils.rag.service.embed_texts", side_effect=lambda texts, **_: [[1.0] * EMBEDDING_DIMENSIONS for _ in texts],
         ) as embed:
             resumed = read_arxiv_passages("2402.08954v1", options=self.options, save_to_kb=True)
             calls = embed.call_count
@@ -306,10 +343,43 @@ class PaperToolTests(unittest.TestCase):
         self.assertEqual(embed.call_count, calls)
         self.assertEqual(resumed["ingest_status"], "indexed")
         self.assertEqual(repeat["paper"]["ingested_at"], saved["paper"]["ingested_at"])
+        store.save.assert_called_once()
+        store.save_vectors.assert_called_once()
         metadata = search_knowledge("paper_metadata", "scientific papers", options=self.options)
         self.assertTrue(metadata["results"][0]["has_fulltext"])
 
+    def test_first_save_creates_bm25_index_and_keeps_text_when_embedding_fails(self):
+        replies = [
+            HTTPError("http://127.0.0.1:6333/collections/paper_fulltext", 404, "missing", {}, None),
+            qdrant_reply(True), qdrant_reply({}), *[qdrant_reply({}) for _ in range(5)],
+            qdrant_reply({"points": [fulltext_point("Evidence")], "next_page_offset": None}),
+        ]
+        with patch("utils.rag.qdrant.urlopen", side_effect=replies) as api, patch(
+            "utils.tools.arxiv_fulltext.lookup_arxiv_paper", return_value=PAPER,
+        ), patch("utils.rag.service.get_arxiv_fulltext", return_value=FULLTEXT), patch(
+            "utils.rag.service.embed_texts", side_effect=EmbeddingError("provider unavailable"),
+        ):
+            result = read_arxiv_passages("2402.08954v1", options=self.options, save_to_kb=True)
+        self.assertEqual(result["ingest_status"], "pending")
+        requests = [call.args[0] for call in api.call_args_list]
+        indexes = [json.loads(request.data) for request in requests if "/index?" in request.full_url]
+        lexical = next(index["field_schema"] for index in indexes if index["field_name"] == "lexical")
+        self.assertTrue(lexical["scoring"])
+        write = next(request for request in requests if "/points?" in request.full_url)
+        payload = json.loads(write.data)
+        self.assertEqual(payload["update_mode"], "insert_only")
+        self.assertEqual(payload["points"][0]["vector"], {})
+        self.assertIn("92 percent", payload["points"][0]["payload"]["text"])
+        with open_knowledge(self.options.db_path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0], 0)
+
     def test_latest_refresh_reports_new_version_and_respects_read_only(self):
+        factory = patch("utils.rag.service.QdrantFulltext")
+        store = factory.start().return_value
+        self.addCleanup(factory.stop)
+        store.chunks.return_value = []
+        store.missing_vectors.return_value = iter([])
+        store.versions.return_value = {"arxiv:2402.08954v1": 1}
         with patch("utils.tools.arxiv_fulltext.lookup_arxiv_paper", return_value=PAPER), patch(
             "utils.rag.service.get_arxiv_fulltext", return_value=FULLTEXT,
         ), patch("utils.rag.service.embed_texts", side_effect=lambda texts, **_: [[1.0] for _ in texts]):

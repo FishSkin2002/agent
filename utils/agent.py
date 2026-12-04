@@ -44,9 +44,9 @@ def _stream_search(function: JsonObject, options: RetrievalOptions) -> Generator
         return {"error": str(error)}
 
 
-def _rag_tools(options: RagConfig) -> list[tuple[JsonObject, Callable, int]]:
+def _rag_tools(options: RagConfig, retrieval: RetrievalOptions) -> list[tuple[JsonObject, Callable, int]]:
     if options.enabled and (options.general or options.paper_metadata or options.paper_fulltext):
-        return [(knowledge_tool(options), partial(search_knowledge, options=options), 3)]
+        return [(knowledge_tool(options, retrieval), partial(search_knowledge, options=options, retrieval=retrieval), 3)]
     return []
 
 
@@ -66,7 +66,7 @@ def _run_tool(function: JsonObject, handler: Callable) -> Generator[Activity, No
     else:
         yield Activity("tool", name)
     try:
-        if "options" in arguments:
+        if "options" in arguments or "retrieval" in arguments:
             raise TypeError("工具配置由程序提供。")
         return handler(**arguments)
     except TypeError:
@@ -92,7 +92,7 @@ def stream_turn(
 ) -> Iterator[str | Activity]:
     """流式输出回答和活动，成功结束后保存完整的对话与工具消息。"""
     history = messages.copy()
-    configured = _rag_tools(rag)
+    configured = _rag_tools(rag, retrieval)
     if google_search_enabled:
         tool, search = google_tool(rag)
         configured.append((tool, search, 2))

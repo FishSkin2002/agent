@@ -25,6 +25,11 @@ rag:
 
 context_management:
   rag_knowledge: true  # 仅在 RAG 可用时生效，支持临时召回和任务内笔记
+  compression:
+    enabled: true         # 仅在上下文接近容量上限时启动摘要
+    trigger_ratio: 0.85    # 触发时的输入 Token 占比
+    target_ratio: 0.65     # 压缩后的目标输入 Token 占比
+    protected_turns: 3    # 保留的近期已完成轮次，至少 3 轮
 
 retrieval:
   rewrite: true  # 提示模型在调用工具前改写英文检索词

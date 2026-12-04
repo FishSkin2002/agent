@@ -6,6 +6,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from .config import DEEPSEEK_MODEL, QWEN_INSTRUCT_MODELS, ConfigError, ModelConfig, read_env
+from .rag.chunking import estimated_tokens
 from .reasoning import SUMMARY_INSTRUCTION, SummaryStream
 
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
@@ -15,6 +16,10 @@ JsonObject = dict[str, Any]
 
 class ModelError(Exception):
     """模型配置、连接或响应错误。"""
+
+
+class ContextLimitError(ModelError):
+    """模型拒绝超过上下文容量的输入。"""
 
 
 def merge_tool_call(calls: dict[int, JsonObject], fragment: JsonObject) -> None:
@@ -54,6 +59,43 @@ def context_window(model: ModelConfig) -> int | None:
     return None
 
 
+def _with_summary_instruction(messages: list[JsonObject]) -> list[JsonObject]:
+    system = {"role": "system", "content": SUMMARY_INSTRUCTION}
+    if messages and messages[0]["role"] == "system":
+        system["content"] = f"{messages[0]['content']}\n\n{SUMMARY_INSTRUCTION}"
+        return [system, *messages[1:]]
+    return [system, *messages]
+
+
+def prompt_token_usage(
+    messages: list[JsonObject], tools: list[JsonObject], model: ModelConfig,
+) -> tuple[int, int | None]:
+    """返回请求的输入 Token 数和分词接口报告的容量。"""
+    if model.name in QWEN_INSTRUCT_MODELS:
+        messages = _with_summary_instruction(messages)
+    payload = {"messages": messages}
+    if tools:
+        payload["tools"] = tools
+    if model.name != DEEPSEEK_MODEL:
+        request = Request(
+            f"{model.local_url.removesuffix('/v1')}/tokenize",
+            data=json.dumps({"model": model.name, **payload}, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        try:
+            with urlopen(request, timeout=2) as response:
+                result = json.load(response)
+        except HTTPError as error:
+            error.close()
+        except (OSError, HTTPException, ValueError):
+            pass
+        else:
+            if isinstance(result, dict) and type(count := result.get("count")) is int and count > 0:
+                limit = result.get("max_model_len")
+                return count, limit if type(limit) is int and limit > 0 else None
+    return estimated_tokens(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))), None
+
+
 def _load_api_key() -> str:
     try:
         key = read_env("DEEPSEEK_API_KEY")
@@ -78,6 +120,7 @@ def _context_limit_error(payload: object) -> bool:
         for fragment in (
             "maximum context length", "context length exceeded",
             "exceeds the model's context", "exceeds the model's maximum context",
+            "please reduce the length of the input prompt",
         )
     )
 
@@ -89,6 +132,7 @@ def stream_completion(
     tool_choice: str,
     include_usage: bool = False,
     model: ModelConfig = ModelConfig(),
+    thinking: bool = True,
 ) -> Iterator[JsonObject]:
     """流式输出选项，并在请求用量时额外输出包含 usage 的事件。"""
     is_deepseek = model.name == DEEPSEEK_MODEL
@@ -96,20 +140,15 @@ def stream_completion(
     endpoint = DEEPSEEK_URL if is_deepseek else f"{model.local_url}/chat/completions"
 
     summary = None
-    if model.name in QWEN_INSTRUCT_MODELS:
+    if thinking and model.name in QWEN_INSTRUCT_MODELS:
         summary = SummaryStream()
-        system_message = {"role": "system", "content": SUMMARY_INSTRUCTION}
-        if messages and messages[0]["role"] == "system":
-            system_message["content"] = f"{messages[0]['content']}\n\n{SUMMARY_INSTRUCTION}"
-            messages = [system_message, *messages[1:]]
-        else:
-            messages = [system_message, *messages]
+        messages = _with_summary_instruction(messages)
 
     payload: JsonObject = {"model": model.name, "messages": messages, "stream": True}
     if include_usage:
         payload["stream_options"] = {"include_usage": True}
     if is_deepseek:
-        payload["thinking"] = {"type": "enabled"}
+        payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
     if tools:
         payload.update(tools=tools, tool_choice=tool_choice)
 
@@ -140,7 +179,7 @@ def stream_completion(
                 chunk = json.loads(data)
                 if chunk.get("error"):
                     if _context_limit_error(chunk):
-                        raise ModelError(context_error)
+                        raise ContextLimitError(context_error)
                     raise ModelError(f"{backend}在生成回答时返回了错误。")
                 choices = chunk.get("choices", [])
                 if choices:
@@ -162,7 +201,7 @@ def stream_completion(
         finally:
             error.close()
         if _context_limit_error(payload):
-            raise ModelError(context_error) from error
+            raise ContextLimitError(context_error) from error
         if not is_deepseek and error.code == 404:
             raise ModelError(
                 f"{backend}请求失败（HTTP 404）。请检查 local_model_url 和服务端模型名。"

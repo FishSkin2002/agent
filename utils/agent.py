@@ -6,6 +6,7 @@ from functools import partial
 from typing import Literal
 
 from .config import DEEPSEEK_MODEL, ContextManagementConfig, ModelConfig, RagConfig, RetrievalOptions
+from .context_compression import HistoryCompression
 from .llm import JsonObject, ModelError, merge_tool_call, stream_completion
 from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, iter_arxiv_search
 from .tools.arxiv_fulltext import ARXIV_READ_TOOL, READ_ARXIV, read_arxiv_paper
@@ -139,11 +140,12 @@ def stream_turn(
     on_context_usage: Callable[[int | None], None] | None = None,
     context_management: ContextManagementConfig = ContextManagementConfig(),
     retained_knowledge: dict[str, JsonObject] | None = None,
+    history_compression: HistoryCompression | None = None,
+    context_limit: int | None = None,
 ) -> Iterator[str | Activity]:
     """流式输出本轮，在成功结束后更新对话历史和调用者提供的研究笔记。"""
     history = messages.copy()
     turn: list[JsonObject] = []
-    user_index = max(0, len(history) - 1)
     configured = _rag_tools(rag, retrieval)
     rag_available = bool(configured)
     manage_rag_knowledge = rag_available and context_management.rag_knowledge
@@ -188,6 +190,10 @@ def stream_turn(
     scoped_calls: set[str] = set()
     retain_calls: set[str] = set()
 
+    def assemble(projected_history: list[JsonObject]) -> list[JsonObject]:
+        user_index = max(0, len(projected_history) - 1)
+        return _model_messages([*projected_history, *turn], user_index, instruction, knowledge.notes)
+
     while True:
         can_call_tools = any(remaining.values())
         parts = []
@@ -197,11 +203,17 @@ def stream_turn(
         finish_reason = None
         context_tokens = None
 
-        choices = stream_completion(
-            _model_messages([*history, *turn], user_index, instruction, knowledge.notes),
-            tools, tool_choice="auto" if can_call_tools else "none", model=model,
-            include_usage=on_context_usage is not None,
-        )
+        tool_choice = "auto" if can_call_tools else "none"
+        include_usage = on_context_usage is not None
+        if history_compression is not None:
+            choices = history_compression.stream(
+                history, assemble, tools, model=model, limit=context_limit, tool_choice=tool_choice,
+                include_usage=include_usage,
+            )
+        else:
+            choices = stream_completion(
+                assemble(history), tools, tool_choice=tool_choice, model=model, include_usage=include_usage,
+            )
         for choice in choices:
             if "usage" in choice:
                 total = choice["usage"].get("total_tokens")

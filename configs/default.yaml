@@ -13,8 +13,11 @@ rag:
   collections:
     general: true         # 通用知识，BM25
     paper_metadata: true  # 论文标题摘要，BM25
-    paper_fulltext: true  # 论文正文，语义优先
+    paper_fulltext: true  # 论文正文，Qdrant 混合检索与重排
   db_path: .rag/knowledge.sqlite3
+  qdrant:
+    url: http://127.0.0.1:6333
+    collection: paper_fulltext
   freshness:
     news_recheck_hours: 6
     general_recheck_hours: 2160
@@ -23,4 +26,4 @@ rag:
 retrieval:
   rewrite: true  # 提示模型在调用工具前改写英文检索词
   expand: true   # 提示模型在调用工具前补充同义词、缩写和相关术语
-  hyde: false    # 用百炼文本嵌入对候选重排，需要 DASHSCOPE_API_KEY
+  hyde: false    # 在线 arXiv 用于重排，正文库用于向量召回

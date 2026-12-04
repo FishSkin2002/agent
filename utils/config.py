@@ -1,4 +1,5 @@
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -18,6 +19,7 @@ QWEN_INSTRUCT_MODELS = (
 QWEN_THINKING_MODELS = ("Qwen3-VL-2B-Thinking", "Qwen3-VL-4B-Thinking")
 CHAT_MODELS = (DEEPSEEK_MODEL, *QWEN_INSTRUCT_MODELS, *QWEN_THINKING_MODELS)
 DEFAULT_LOCAL_URL = "http://127.0.0.1:8000/v1"
+DEFAULT_QDRANT_URL = "http://127.0.0.1:6333"
 
 
 class ConfigError(Exception):
@@ -47,6 +49,8 @@ class RagConfig:
     news_recheck_hours: int = 6
     general_recheck_hours: int = 2160
     paper_recheck_hours: int = 24
+    qdrant_url: str = DEFAULT_QDRANT_URL
+    qdrant_collection: str = "paper_fulltext"
 
 
 @dataclass(frozen=True)
@@ -116,6 +120,28 @@ def _read_rag(config: dict) -> RagConfig:
     if not isinstance(db_path, str) or not db_path.strip() or "\\x00" in db_path:
         raise ConfigError("rag.db_path 必须是非空路径。")
     values["db_path"] = PROJECT_ROOT / db_path.strip()
+    qdrant = section.get("qdrant", {})
+    if not isinstance(qdrant, dict):
+        raise ConfigError("rag.qdrant 必须是一个映射。")
+    url = qdrant.get("url", defaults.qdrant_url)
+    error_message = "rag.qdrant.url 必须是有效的 HTTP 或 HTTPS 地址。"
+    if not isinstance(url, str):
+        raise ConfigError(error_message)
+    url = url.strip().rstrip("/")
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as error:
+        raise ConfigError(error_message) from error
+    if (
+        parts.scheme not in ("http", "https") or not parts.hostname or port == 0
+        or parts.username is not None or parts.query or parts.fragment or any(char.isspace() for char in url)
+    ):
+        raise ConfigError(error_message)
+    collection = qdrant.get("collection", defaults.qdrant_collection)
+    if not isinstance(collection, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", collection):
+        raise ConfigError("rag.qdrant.collection 必须由 1 至 128 个字母、数字、下划线或连字符组成。")
+    values.update(qdrant_url=url, qdrant_collection=collection)
     freshness = section.get("freshness", {})
     if not isinstance(freshness, dict):
         raise ConfigError("rag.freshness 必须是一个映射。")

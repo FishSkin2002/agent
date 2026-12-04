@@ -5,23 +5,28 @@ import sqlite3
 import time
 from collections import Counter
 from dataclasses import replace
+from datetime import date, datetime
+from itertools import islice
 from pathlib import Path
 from urllib.parse import quote
 
-from ..config import RagConfig
+from ..config import RagConfig, RetrievalOptions
 from ..document import Passage
 from ..llm import JsonObject
 from ..tools.arxiv import ArxivSearchError
 from ..tools.arxiv_fulltext import FulltextError, get_arxiv_fulltext, parse_arxiv_id, resolve_arxiv_paper, version_info
 from ..tools.current_time import utc_now
 from ..tools.google import parse_date, search_google
-from ..tools.retrieval import EMBEDDING_BATCH_SIZE, EmbeddingError, embed_texts
+from ..tools.retrieval import (
+    EMBEDDING_BATCH_SIZE, EMBEDDING_DIMENSIONS, EmbeddingError, RerankError, embed_texts, fulltext_queries,
+    rerank_passages,
+)
 from .chunking import CHUNKER_VERSION, split_passages
 from .knowledge import (
-    Document, browse_chunks, chunks_for, document_evidence, find_paper, fulltext_versions, general_excerpt,
-    has_vectors, missing_vectors, open_knowledge, paper_documents, resolve_paper_ids, save_document, save_vectors,
-    search_chunks, search_documents, search_terms,
+    Document, document_evidence, find_paper, general_excerpt, open_knowledge, paper_documents, resolve_paper_ids,
+    save_document, search_documents, search_terms,
 )
+from .qdrant import QdrantError, QdrantFulltext, fulltext_filter
 
 
 COLLECTIONS = ("general", "paper_metadata", "paper_fulltext")
@@ -40,6 +45,96 @@ def _citation(base: str | None, locator: str) -> str | None:
     return base + quote(locator, safe="#=-._:") if locator else base
 
 
+def _indexed_versions(store: QdrantFulltext, paper_ids: list[str]) -> dict[str, list[JsonObject]]:
+    by_series = {}
+    for identifier, count in store.versions(paper_ids).items():
+        series, number = version_info(identifier.removeprefix("arxiv:"))
+        by_series.setdefault(f"arxiv:{series}", []).append({
+            "id": identifier, "version": number, "chunk_count": count,
+        })
+    for versions in by_series.values():
+        versions.sort(key=lambda version: version["version"], reverse=True)
+    return by_series
+
+
+def _search_fulltext(
+    query: str | None, options: RagConfig, retrieval: RetrievalOptions, preparation: JsonObject,
+    paper_ids: list[str] | None, after: date | None, before: date | None, offset: int, limit: int,
+    result: JsonObject, now: datetime,
+) -> JsonObject:
+    store = QdrantFulltext(options)
+    if not store.exists():
+        return result
+    identifiers = None
+    if paper_ids is not None:
+        versions = _indexed_versions(store, paper_ids)
+        available = {version["id"] for entries in versions.values() for version in entries}
+        identifiers = []
+        for identifier in paper_ids:
+            if identifier in available:
+                identifiers.append(identifier)
+            elif identifier in versions:
+                identifiers.append(versions[identifier][0]["id"])
+        if not identifiers:
+            return result
+
+    scope = fulltext_filter(identifiers, after, before)
+    if query is None:
+        hits = store.chunks(scope)
+        result["retrieval"] = "linked"
+        result["next_offset"] = offset + limit if len(hits) > offset + limit else None
+        hits = hits[offset:offset + limit]
+    else:
+        lexical, hypothetical, steps = fulltext_queries(query, preparation, retrieval)
+        notes = []
+        vectors = []
+        if store.has_vectors(scope):
+            try:
+                vectors = embed_texts([*lexical, hypothetical] if hypothetical else lexical, timeout=8)
+                if any(len(vector) != EMBEDDING_DIMENSIONS for vector in vectors):
+                    vectors = []
+                    raise EmbeddingError(f"正文查询向量必须为 {EMBEDDING_DIMENSIONS} 维。")
+            except EmbeddingError as error:
+                notes.append(f"{error} 已用关键词检索。")
+        if vectors and hypothetical:
+            steps.append("hyde_recall")
+        hits = store.search(scope, lexical, vectors, max(20, 4 * limit))
+        if len(lexical) + len(vectors) > 1:
+            steps.append("rrf")
+        if len(hits) > 1:
+            passages = ["\n".join(filter(None, (hit["paper"]["title"], hit["heading"], hit["text"]))) for hit in hits]
+            try:
+                order = rerank_passages(query, passages, limit)
+            except RerankError as error:
+                notes.append(f"{error} 已沿用召回排名。")
+            else:
+                hits = [hits[index] for index in order]
+                steps.append("rerank")
+        result["retrieval"] = "hybrid" if vectors else "bm25"
+        result["retrieval_steps"] = steps
+        if notes:
+            result["note"] = " ".join(notes)
+        hits = hits[:limit]
+
+    for chunk in hits:
+        row = chunk["paper"]
+        evidence = document_evidence(row, options, now)
+        result["results"].append({
+            **evidence,
+            "abstract": row["summary"][:_MAX_SNIPPET_CHARS],
+            "evidence_type": "paper_fulltext",
+            "chunk_id": f"{row['id']}:{chunk['chunker_version']}:{chunk['ordinal']}",
+            "ordinal": chunk["ordinal"],
+            "heading": chunk["heading"],
+            "location": chunk["locator"],
+            "citation_url": _citation(evidence.get("fulltext_url"), chunk["locator"]),
+            "text": chunk["text"] if query is None else chunk["text"][:_MAX_SNIPPET_CHARS],
+        })
+    if hits:
+        result["status"] = "ok"
+    return result
+
+
 def search_knowledge(
     collection: str | None = None,
     query: str | None = None,
@@ -51,6 +146,8 @@ def search_knowledge(
     published_before: str | None = None,
     offset: int = 0,
     level: str | None = None,
+    retrieval: RetrievalOptions = RetrievalOptions(),
+    preparation: JsonObject | None = None,
 ) -> JsonObject:
     """Search a collection directly, or follow a known paper ID across collections."""
     if collection is None:
@@ -61,6 +158,8 @@ def search_knowledge(
         raise ValueError("所选知识库未启用。")
     if query is not None:
         query = _query(query)
+    if preparation is not None and not isinstance(preparation, dict):
+        raise ValueError("preparation 必须是 JSON 对象。")
     if paper_ids is not None and (
         collection == "general" or not isinstance(paper_ids, list) or not 1 <= len(paper_ids) <= 20
         or any(not isinstance(item, str) or not 1 <= len(item) <= 100 for item in paper_ids)
@@ -81,64 +180,43 @@ def search_knowledge(
 
     now = utc_now()
     result = {"collection": collection, "as_of": now.isoformat(timespec="seconds"), "status": "no_match", "results": []}
+    if collection == "paper_fulltext":
+        try:
+            return _search_fulltext(
+                query, options, retrieval, preparation or {}, paper_ids, after, before, offset, max_results, result, now,
+            )
+        except QdrantError as error:
+            return {**result, "status": "unavailable", "error": str(error)}
+
     with open_knowledge(options.db_path) as db:
         if db is None:
             return result
-        record_ids = None if paper_ids is None else resolve_paper_ids(
-            db, paper_ids, with_fulltext=collection == "paper_fulltext",
-        )
-        if collection == "paper_fulltext":
-            if browse_fulltext:
-                matches, result["next_offset"] = browse_chunks(
-                    db, record_ids or [], published_after, published_before, offset, max_results,
-                )
-                result["retrieval"] = "linked"
-            else:
-                vector = None
-                if has_vectors(db, record_ids, published_after, published_before):
-                    try:
-                        vector = embed_texts([query], timeout=8)[0]
-                    except EmbeddingError as error:
-                        result["note"] = f"{error} 已用关键词检索。"
-                matches, result["retrieval"] = search_chunks(
-                    db, record_ids, query, max_results, vector, published_after, published_before,
-                )
-            for row, chunk in matches:
-                evidence = document_evidence(row, options, now)
-                result["results"].append({
-                    **evidence,
-                    "abstract": row["summary"][:_MAX_SNIPPET_CHARS],
-                    "evidence_type": "paper_fulltext",
-                    "chunk_id": f"{row['id']}:{chunk['chunker_version']}:{chunk['ordinal']}",
-                    "ordinal": chunk["ordinal"],
-                    "heading": chunk["heading"],
-                    "location": chunk["locator"],
-                    "citation_url": _citation(evidence.get("fulltext_url"), chunk["locator"]),
-                    "text": chunk["text"] if browse_fulltext else chunk["text"][:_MAX_SNIPPET_CHARS],
-                })
+        record_ids = None if paper_ids is None else resolve_paper_ids(db, paper_ids)
+        kind = "general" if collection == "general" else "paper"
+        if query is None:
+            rows = paper_documents(db, record_ids or [], published_after, published_before, max_results)
+            result["retrieval"] = "linked"
         else:
-            kind = "paper" if collection == "paper_metadata" else "general"
-            if query is None:
-                rows = paper_documents(db, record_ids or [], published_after, published_before, max_results)
-                result["retrieval"] = "linked"
+            rows = search_documents(
+                db, kind, query, published_after, published_before, max_results, record_ids=record_ids,
+            )
+            result["retrieval"] = "bm25"
+        versions = {}
+        if kind == "paper" and options.paper_fulltext:
+            try:
+                versions = _indexed_versions(QdrantFulltext(options), list({row["series"] for row in rows}))
+            except QdrantError as error:
+                result["note"] = f"{error} 暂时无法核对正文版本。"
+        for row in rows:
+            evidence = document_evidence(row, options, now)
+            if kind == "paper":
+                evidence["abstract"] = row["summary"] if query is None else row["summary"][:_MAX_SNIPPET_CHARS]
+                evidence["fulltext_versions"] = versions.get(row["series"], [])
+                evidence["has_fulltext"] = any(version["id"] == row["id"] for version in evidence["fulltext_versions"])
             else:
-                rows = search_documents(
-                    db, kind, query, published_after, published_before, max_results, record_ids=record_ids,
-                )
-                result["retrieval"] = "bm25"
-            for row in rows:
-                evidence = document_evidence(row, options, now)
-                if kind == "paper":
-                    evidence["abstract"] = row["summary"] if query is None else row["summary"][:_MAX_SNIPPET_CHARS]
-                    evidence["fulltext_versions"] = [
-                        {"id": version["id"], "version": version["version"] or None, "chunk_count": version["chunk_count"]}
-                        for version in fulltext_versions(db, row["series"])
-                    ]
-                    evidence["has_fulltext"] = any(version["id"] == row["id"] for version in evidence["fulltext_versions"])
-                else:
-                    excerpt = general_excerpt(db, row["id"], query)
-                    evidence["text"] = (excerpt or row["summary"])[:_MAX_SNIPPET_CHARS]
-                result["results"].append(evidence)
+                excerpt = general_excerpt(db, row["id"], query)
+                evidence["text"] = (excerpt or row["summary"])[:_MAX_SNIPPET_CHARS]
+            result["results"].append(evidence)
     if result["results"]:
         result["status"] = "ok"
     return result
@@ -250,32 +328,44 @@ def _read_result(document: Document, chunks: list[Passage], query: str, *, state
     }
 
 
-def _ingest_paper(options: RagConfig, document: Document, chunks: list[Passage] | None) -> tuple[str, str, list[str]]:
+def _ingest_paper(
+    options: RagConfig, store: QdrantFulltext, document: Document, chunks: list[Passage], cached: bool,
+) -> tuple[str, str, list[str]]:
     notes = []
     with open_knowledge(options.db_path, writable=True) as db:
         with db:
-            checksum = save_document(db, document, chunks)
-        stored = find_paper(db, document.id)
-        pending = missing_vectors(db, document.id)
+            save_document(db, document)
+        stored = dict(find_paper(db, document.id))
+    ingested_at = stored["ingested_at"]
+    if not chunks:
+        return "metadata_only", ingested_at, notes
+
+    try:
+        if cached:
+            store.update_paper(stored)
+        else:
+            store.save(stored, chunks)
+    except QdrantError as error:
+        return "metadata_only", ingested_at, [str(error)]
+
+    try:
+        pending = store.missing_vectors(document.id)
         deadline = time.monotonic() + 20
-        for start in range(0, len(pending), EMBEDDING_BATCH_SIZE):
+        while batch := list(islice(pending, EMBEDDING_BATCH_SIZE)):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 notes.append("本次向量化达到等待上限，之后可继续补齐。")
-                break
-            batch = pending[start:start + EMBEDDING_BATCH_SIZE]
-            texts = ["\n".join(filter(None, (row["title"], row["heading"], row["text"]))) for row in batch]
-            try:
-                vectors = embed_texts(texts, timeout=min(remaining, 8))
-            except EmbeddingError as error:
-                notes.append(f"{error} 原文已保存，可先按关键词查找。")
-                break
-            with db:
-                save_vectors(db, document.id, checksum, [(row["id"], vector) for row, vector in zip(batch, vectors)])
-        if stored["content_hash"] is None:
-            return "metadata_only", stored["ingested_at"], notes
-        state = "pending" if missing_vectors(db, document.id) else "indexed"
-        return state, stored["ingested_at"], notes
+                return "pending", ingested_at, notes
+            texts = [
+                "\n".join(filter(None, (stored["title"], point["payload"]["heading"], point["payload"]["text"])))
+                for point in batch
+            ]
+            vectors = embed_texts(texts, timeout=min(remaining, 8))
+            store.save_vectors(batch, vectors)
+    except (EmbeddingError, QdrantError) as error:
+        notes.append(f"{error} 原文已保存，可先按关键词查找。")
+        return "pending", ingested_at, notes
+    return "indexed", ingested_at, notes
 
 
 def read_arxiv_passages(
@@ -295,10 +385,22 @@ def read_arxiv_passages(
     chunks = []
     cached = False
     notes = []
+    store = QdrantFulltext(options)
+    cache_checked = set()
+
+    def cached_passages(version_id: str) -> list[Passage]:
+        cache_checked.add(version_id)
+        try:
+            points = store.chunks(fulltext_filter([version_id]))
+        except QdrantError as error:
+            notes.append(str(error))
+            return []
+        return [Passage(point["text"], point["heading"], point["locator"]) for point in points]
+
     with open_knowledge(options.db_path) as db:
         if db is not None and (row := find_paper(db, "arxiv:" + identifier)) is not None:
             document = _paper_from_row(row)
-            chunks = chunks_for(db, document.id)
+            chunks = cached_passages(document.id)
             refresh = refresh or (not version and document_evidence(row, options, now)["freshness"] != "checked")
             cached = bool(chunks)
     if document is None or refresh or not chunks:
@@ -335,7 +437,8 @@ def read_arxiv_passages(
             if not cached:
                 with open_knowledge(options.db_path) as db:
                     if db is not None and (row := find_paper(db, document.id)) is not None:
-                        chunks = chunks_for(db, document.id)
+                        if document.id not in cache_checked:
+                            chunks = cached_passages(document.id)
                         if chunks:
                             stored = _paper_from_row(row)
                             document = replace(document, metadata={**document.metadata, **stored.metadata})
@@ -351,7 +454,7 @@ def read_arxiv_passages(
     state = "read_only"
     ingested_at = None
     if save_to_kb:
-        state, ingested_at, ingest_notes = _ingest_paper(options, document, chunks if chunks and not cached else None)
+        state, ingested_at, ingest_notes = _ingest_paper(options, store, document, chunks, cached)
         notes.extend(ingest_notes)
     result = _read_result(document, chunks, query, state=state, notes=notes)
     if ingested_at:

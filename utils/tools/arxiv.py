@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 
 from ..config import RetrievalOptions
 from ..llm import JsonObject
-from .retrieval import EmbeddingError, build_search_plan, rank_passages
+from .retrieval import EmbeddingError, build_search_plan, preparation_properties, rank_passages
 
 
 API_URL = "https://export.arxiv.org/api/query"
@@ -76,34 +76,9 @@ ARXIV_TOOL = {
 
 def arxiv_tool(options: RetrievalOptions) -> JsonObject:
     """Expose the enabled retrieval instructions before the model prepares a tool call."""
-    properties = {}
-    terms = {
-        "type": "array", "minItems": 1, "maxItems": 4,
-        "items": {"type": "string", "maxLength": 80},
-    }
-    if options.rewrite:
-        properties["rewrite"] = {
-            **terms,
-            "description": "把研究主题改写为 1 到 4 个精炼的英文关键词或短语。",
-        }
-    if options.expand:
-        properties["expand"] = {
-            "type": "array",
-            "maxItems": 3,
-            "items": terms,
-            "description": "补充最多三组英文替代表述，使用同义词、缩写或领域术语，每组保留主题的核心概念。",
-        }
-    if options.hyde:
-        properties["hypothetical_abstract"] = {
-            "type": "string",
-            "maxLength": 1500,
-            "description": (
-                "仅在主题明确、语义表述较模糊且按相关性排序时，生成假设论文摘要。"
-                "无论用户使用哪种语言，都用英文撰写整篇摘要，最多 120 词。"
-                "省略作者、引文、链接、实验数值和事实性结论。"
-                "假设摘要仅用于本地 BGE 重排，排序依据是候选与假设摘要的向量相似度。"
-            ),
-        }
+    properties = preparation_properties(
+        options, "仅在按相关性排序时提供，使用假设摘要的向量对 arXiv 召回结果重排。",
+    )
     if not properties:
         return ARXIV_TOOL
 

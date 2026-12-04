@@ -10,9 +10,9 @@ from .llm import JsonObject, ModelError, merge_tool_call, stream_completion
 from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, iter_arxiv_search
 from .tools.arxiv_fulltext import ARXIV_READ_TOOL, READ_ARXIV, read_arxiv_paper
 from .tools.current_time import CURRENT_TIME, CURRENT_TIME_TOOL, get_current_time
-from .tools.google import GOOGLE_TOOL, SEARCH_GOOGLE, GoogleSearchError
+from .tools.google import GoogleSearchError, google_tool
 from .tools.local_file import READ_LOCAL_FILE, local_file_tool
-from .tools.rag import ARXIV_PASSAGES_TOOL, google_knowledge, knowledge_tool, read_arxiv_passages, search_knowledge
+from .tools.rag import ARXIV_PASSAGES_TOOL, knowledge_tool, read_arxiv_passages, search_knowledge
 
 
 MAX_SEARCHES_PER_TURN = 3
@@ -45,14 +45,9 @@ def _stream_search(function: JsonObject, options: RetrievalOptions) -> Generator
 
 
 def _rag_tools(options: RagConfig) -> list[tuple[JsonObject, Callable, int]]:
-    if not options.enabled:
-        return []
-    tools = []
-    if options.general or options.paper_metadata or options.paper_fulltext:
-        tools.append((knowledge_tool(options), partial(search_knowledge, options=options), 3))
-    if options.general and options.google_search:
-        tools.append((GOOGLE_TOOL, partial(google_knowledge, options=options), 2))
-    return tools
+    if options.enabled and (options.general or options.paper_metadata or options.paper_fulltext):
+        return [(knowledge_tool(options), partial(search_knowledge, options=options), 3)]
+    return []
 
 
 def _run_tool(function: JsonObject, handler: Callable) -> Generator[Activity, None, JsonObject]:
@@ -91,12 +86,16 @@ def stream_turn(
     current_time_enabled: bool = False,
     rag: RagConfig = RagConfig(),
     arxiv_fulltext_enabled: bool = False,
+    google_search_enabled: bool = False,
     local_files: tuple[str, ...] = (),
     on_context_usage: Callable[[int | None], None] | None = None,
 ) -> Iterator[str | Activity]:
     """流式输出回答和活动，成功结束后保存完整的对话与工具消息。"""
     history = messages.copy()
     configured = _rag_tools(rag)
+    if google_search_enabled:
+        tool, search = google_tool(rag)
+        configured.append((tool, search, 2))
     if local_files:
         file_tool, read_file = local_file_tool(local_files, rag)
         configured.append((file_tool, read_file, 2 * len(local_files)))

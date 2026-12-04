@@ -6,6 +6,7 @@ tools:
   arxiv: true  # 改成 false 关闭 arXiv 检索
   arxiv_fulltext: true  # 独立读取 arXiv 原文，关闭 RAG 时提供全文对比基线
   current_time: false  # 只读当前时刻，支持 UTC 和 Asia/Shanghai
+  google_search: false  # Google 网页和新闻搜索，需要 SERPAPI_API_KEY
 
 rag:
   enabled: false
@@ -13,7 +14,6 @@ rag:
     general: true         # 通用知识，BM25
     paper_metadata: true  # 论文标题摘要，BM25
     paper_fulltext: true  # 论文正文，语义优先
-  google_search: false  # 需要 SERPAPI_API_KEY
   db_path: .rag/knowledge.sqlite3
   freshness:
     news_recheck_hours: 6

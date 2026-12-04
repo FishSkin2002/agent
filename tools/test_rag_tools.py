@@ -14,8 +14,8 @@ from utils.rag.chunking import estimated_tokens, split_passages
 from utils.rag.knowledge import Document, missing_vectors, open_knowledge, save_document, save_vectors
 from utils.tools.arxiv_fulltext import FulltextError, extract_html, get_arxiv_fulltext, read_arxiv_paper
 from utils.tools.current_time import get_current_time
-from utils.tools.google import GoogleSearchError, search_google
-from utils.tools.rag import google_knowledge, knowledge_tool, read_arxiv_passages, search_knowledge
+from utils.tools.google import GoogleSearchError, google_tool, search_google
+from utils.tools.rag import knowledge_tool, read_arxiv_passages, search_knowledge
 from utils.tools.retrieval import EmbeddingError
 
 
@@ -61,7 +61,7 @@ class GoogleToolTests(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.options = RagConfig(enabled=True, google_search=True, db_path=Path(self.tmp.name) / "knowledge.sqlite")
+        self.options = RagConfig(enabled=True, db_path=Path(self.tmp.name) / "knowledge.sqlite")
 
     def test_missing_key_stops_before_network(self):
         with patch("utils.tools.google.read_env", return_value=""), patch("utils.tools.google.build_opener") as opener:
@@ -88,11 +88,23 @@ class GoogleToolTests(unittest.TestCase):
         self.assertEqual([row["url"] for row in result["results"]], ["https://example.com/item"])
         self.assertNotIn("test-key", json.dumps(result))
 
+    def test_google_search_works_without_a_general_knowledge_base(self):
+        for options in (replace(self.options, enabled=False), replace(self.options, general=False)):
+            with self.subTest(options=options):
+                tool, search = google_tool(options)
+                self.assertNotIn("save_to_kb", tool["function"]["parameters"]["properties"])
+                with patch("utils.tools.google._request_google", return_value=NEWS):
+                    result = search("气候", news=True)
+                self.assertEqual(result["results"][0]["title"], "气候报告")
+                self.assertFalse(options.db_path.exists())
+
     def test_news_keeps_publication_and_ingest_dates_separate(self):
+        tool, search = google_tool(self.options)
+        self.assertIn("save_to_kb", tool["function"]["parameters"]["properties"])
         with patch("utils.tools.google._request_google", return_value=NEWS) as request:
-            google_knowledge("气候", options=self.options, news=True)
+            search("气候", news=True)
             self.assertFalse(self.options.db_path.exists())
-            result = google_knowledge("气候", options=self.options, news=True, save_to_kb=True)
+            result = search("气候", news=True, save_to_kb=True)
         self.assertEqual(request.call_args.args[0]["tbm"], "nws")
         self.assertTrue(result["saved"])
         evidence = search_knowledge("general", "气候", options=self.options)["results"][0]

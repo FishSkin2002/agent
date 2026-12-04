@@ -13,7 +13,7 @@ python -m pip install -r requirements.txt 'vllm==0.33.0' --extra-index-url https
 
 8 GiB 显存优先使用 Qwen3-VL-2B。两个版本的官方权重均约 4.26 GB，可为 vLLM 的运行开销和 KV 缓存留出更多显存。将所选模型完整下载到项目根目录的 `models/` 下，整个目录由 Git 忽略。 [Thinking 权重](https://huggingface.co/Qwen/Qwen3-VL-2B-Thinking/tree/main) · [Instruct 权重](https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct/tree/main)
 
-| `config.yaml` 的 `model` | 权重路径 | 官方仓库 |
+| 配置文件的 `model` | 权重路径 | 官方仓库 |
 | --- | --- | --- |
 | `Qwen3-VL-2B-Thinking` | `models/Qwen3-VL-2B-Thinking/` | [Qwen3-VL-2B-Thinking](https://huggingface.co/Qwen/Qwen3-VL-2B-Thinking) |
 | `Qwen3-VL-2B-Instruct` | `models/Qwen3-VL-2B-Instruct/` | [Qwen3-VL-2B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct) |
@@ -25,7 +25,7 @@ qwen_model=Qwen3-VL-2B-Thinking
 hf download "Qwen/$qwen_model" --local-dir "./models/$qwen_model"
 ```
 
-启动时如果把 Hugging Face 仓库 ID 交给 vLLM，例如 `vllm serve Qwen/Qwen3-VL-2B-Thinking`，它会把缺失的权重下载到 Hugging Face 缓存。下面的命令使用 `./models/...` 本地路径，需先下载对应模型。`config.yaml` 中的 `model` 只决定智能体请求的服务模型名。 [vLLM 权重缓存参数](https://docs.vllm.ai/en/latest/cli/serve/#-download-dir)
+启动时如果把 Hugging Face 仓库 ID 交给 vLLM，例如 `vllm serve Qwen/Qwen3-VL-2B-Thinking`，它会把缺失的权重下载到 Hugging Face 缓存。下面的命令使用 `./models/...` 本地路径，需先下载对应模型。配置文件中的 `model` 只决定智能体请求的服务模型名。 [vLLM 权重缓存参数](https://docs.vllm.ai/en/latest/cli/serve/#-download-dir)
 
 ## 启动模型服务
 
@@ -55,11 +55,11 @@ Thinking 版的推理内容以淡色多行展开，Instruct 版会生成简短�
 
 交互式对话按收到的顺序显示思考、工具调用和回复，并在每次输入前显示上下文占用。占用取上一轮最后一次对话模型请求的输入和输出 token 总数。上限读取本地 vLLM 服务为所选模型返回的 `max_model_len`，对应启动时的 `--max-model-len`。服务缺少用量或上限时，对应位置显示「未知」。
 
-在 `config.yaml` 选择正在运行的模型。服务使用其他地址时，调整 `local_model_url`。
+将 `configs/default.yaml` 复制为 `configs/qwen.yaml`，在该文件中选择正在运行的模型。服务使用其他地址时，调整 `local_model_url`。
 
 ```yaml
 model: Qwen3-VL-2B-Thinking
 local_model_url: http://127.0.0.1:8000/v1
 ```
 
-运行 `python main.py` 后，所选模型会在对话请求中按已开启的检索选项准备 arXiv 工具参数。将 `model` 改回 `deepseek-flash` 即可切回 DeepSeek。
+运行 `python main.py --config qwen` 后，所选模型会在对话请求中按已开启的检索选项准备 arXiv 工具参数。运行 `python main.py` 会使用默认配置中的 DeepSeek。

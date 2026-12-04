@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from heapq import nlargest
 from math import hypot
 from pathlib import Path
 
@@ -12,8 +13,8 @@ from ..config import RagConfig
 from ..document import Passage
 from ..llm import JsonObject
 from .chunking import CHUNKER_VERSION
-from .current_time import utc_now
-from .retrieval import EMBEDDING_MODEL
+from ..tools.current_time import utc_now
+from ..tools.retrieval import EMBEDDING_MODEL
 
 
 _SCHEMA = """
@@ -170,11 +171,29 @@ def save_document(db: sqlite3.Connection, document: Document, chunks: list[Passa
     return content_hash or ""
 
 
-def find_paper(db: sqlite3.Connection, paper_id: str):
+def find_paper(db: sqlite3.Connection, paper_id: str, *, with_fulltext: bool = False) -> sqlite3.Row | None:
+    fulltext = "AND EXISTS (SELECT 1 FROM chunks c WHERE c.document_id = d.id)" if with_fulltext else ""
     return db.execute(
-        "SELECT * FROM documents WHERE kind = 'paper' AND (id = ? OR series = ?) ORDER BY version DESC LIMIT 1",
+        f"""SELECT d.* FROM documents d WHERE d.kind = 'paper' AND (d.id = ? OR d.series = ?)
+            {fulltext} ORDER BY d.version DESC, d.id LIMIT 1""",
         (paper_id, paper_id),
     ).fetchone()
+
+
+def resolve_paper_ids(db: sqlite3.Connection, paper_ids: list[str], *, with_fulltext: bool) -> list[str]:
+    return list(dict.fromkeys(
+        row["id"] for paper_id in paper_ids if (row := find_paper(db, paper_id, with_fulltext=with_fulltext))
+    ))
+
+
+def fulltext_versions(db: sqlite3.Connection, series: str) -> list[sqlite3.Row]:
+    return db.execute(
+        """SELECT d.id, d.version, COUNT(*) AS chunk_count
+           FROM documents d JOIN chunks c ON c.document_id = d.id
+           WHERE d.kind = 'paper' AND d.series = ?
+           GROUP BY d.id ORDER BY d.version DESC, d.id""",
+        (series,),
+    ).fetchall()
 
 
 def chunks_for(db: sqlite3.Connection, document_id: str) -> list[Passage]:
@@ -230,92 +249,154 @@ def document_evidence(row: sqlite3.Row, options: RagConfig, now: datetime) -> Js
     }
 
 
+def document_scope(
+    kind: str, record_ids: list[str] | None, after: str | None, before: str | None,
+) -> tuple[str, list[str]]:
+    conditions = ["d.kind = ?"]
+    parameters = [kind]
+    if record_ids is not None:
+        if record_ids:
+            marks = ", ".join("?" for _ in record_ids)
+            conditions.append(f"d.id IN ({marks})")
+            parameters.extend(record_ids)
+        else:
+            conditions.append("0")
+    if after:
+        conditions.append("SUBSTR(d.published_at, 1, 10) >= ?")
+        parameters.append(after)
+    if before:
+        conditions.append("SUBSTR(d.published_at, 1, 10) <= ?")
+        parameters.append(before)
+    return " AND ".join(conditions), parameters
+
+
 def search_documents(
     db: sqlite3.Connection, kind: str, query: str, after: str | None, before: str | None, limit: int,
+    *, record_ids: list[str] | None = None,
 ) -> list[sqlite3.Row]:
     expression = query_expression(query)
     if not expression:
         return []
+    predicate, args = document_scope(kind, record_ids, after, before)
+    latest = """
+        AND d.version = (SELECT MAX(version) FROM documents WHERE series = d.series)
+    """ if kind == "paper" and record_ids is None else ""
     return db.execute(
-        """
+        f"""
         WITH ranked AS (
             SELECT d.*, bm25(document_fts, 0.0, 4.0, 1.0, 2.0) AS score
             FROM document_fts JOIN documents d ON d.id = document_fts.document_id
-            WHERE document_fts MATCH ? AND d.kind = ?
-              AND (? IS NULL OR SUBSTR(d.published_at, 1, 10) >= ?)
-              AND (? IS NULL OR SUBSTR(d.published_at, 1, 10) <= ?)
-              AND (d.kind <> 'paper' OR d.version = (
-                  SELECT MAX(version) FROM documents WHERE series = d.series
-              ))
+            WHERE document_fts MATCH ? AND {predicate} {latest}
         ) SELECT * FROM ranked ORDER BY score, id LIMIT ?
         """,
-        (expression, kind, after, after, before, before, limit),
+        (expression, *args, limit),
     ).fetchall()
 
 
-def _record_ids(db: sqlite3.Connection, paper_ids: list[str]) -> list[str]:
-    ids = []
-    for paper_id in paper_ids:
-        row = db.execute(
-            """SELECT d.id FROM documents d WHERE kind = 'paper' AND (id = ? OR series = ?)
-               AND EXISTS (SELECT 1 FROM chunks c WHERE c.document_id = d.id)
-               ORDER BY version DESC LIMIT 1""",
-            (paper_id, paper_id),
-        ).fetchone()
-        if row is not None and row["id"] not in ids:
-            ids.append(row["id"])
-    return ids
+def paper_documents(
+    db: sqlite3.Connection, record_ids: list[str], after: str | None, before: str | None, limit: int,
+) -> list[sqlite3.Row]:
+    predicate, args = document_scope("paper", record_ids, after, before)
+    return db.execute(
+        f"SELECT d.* FROM documents d WHERE {predicate} ORDER BY d.id LIMIT ?",
+        (*args, limit),
+    ).fetchall()
 
 
-def search_chunks(
-    db: sqlite3.Connection, paper_ids: list[str], query: str, limit: int, query_vector: list[float] | None,
-) -> list[tuple[sqlite3.Row, sqlite3.Row]]:
-    ids = _record_ids(db, paper_ids)
-    if not ids:
-        return []
-    marks = ", ".join("?" for _ in ids)
-    expression = query_expression(query)
-    lexical = db.execute(
-        f"""SELECT c.id FROM chunk_fts JOIN chunks c ON c.id = chunk_fts.rowid
-            WHERE chunk_fts MATCH ? AND c.document_id IN ({marks})
-            ORDER BY bm25(chunk_fts, 2.0, 1.0), c.id LIMIT ?""",
-        (expression, *ids, limit * 4),
-    ).fetchall() if expression else []
-    scores = {row["id"]: 1 / (60 + rank) for rank, row in enumerate(lexical, 1)}
-    if query_vector and (query_norm := hypot(*query_vector)):
-        rows = db.execute(
-            f"""SELECT c.id, c.vector FROM chunks c WHERE c.document_id IN ({marks}) AND c.vector_model = ?
-                AND NOT EXISTS (SELECT 1 FROM chunks p WHERE p.document_id = c.document_id
-                                AND (p.vector_model IS NULL OR p.vector_model <> ?))""",
-            (*ids, EMBEDDING_MODEL, EMBEDDING_MODEL),
-        )
-        similarities = []
-        for row in rows:
-            vector = json.loads(row["vector"])
-            if len(vector) == len(query_vector) and (norm := hypot(*vector)):
-                cosine = sum(a * b for a, b in zip(vector, query_vector)) / (norm * query_norm)
-                similarities.append((cosine, row["id"]))
-        for rank, (_, row_id) in enumerate(sorted(similarities, reverse=True)[:limit * 4], 1):
-            scores[row_id] = scores.get(row_id, 0.0) + 1 / (60 + rank)
+def _with_documents(db: sqlite3.Connection, chunks) -> list[tuple[sqlite3.Row, sqlite3.Row]]:
+    documents = {}
     results = []
-    for row_id in sorted(scores, key=lambda key: (-scores[key], key))[:limit]:
-        chunk = db.execute("SELECT * FROM chunks WHERE id = ?", (row_id,)).fetchone()
-        document = db.execute("SELECT * FROM documents WHERE id = ?", (chunk["document_id"],)).fetchone()
-        results.append((document, chunk))
+    for chunk in chunks:
+        key = chunk["document_id"]
+        if key not in documents:
+            documents[key] = db.execute("SELECT * FROM documents WHERE id = ?", (key,)).fetchone()
+        results.append((documents[key], chunk))
     return results
 
 
-def has_vectors(db: sqlite3.Connection, paper_ids: list[str]) -> bool:
-    ids = _record_ids(db, paper_ids)
-    if not ids:
-        return False
-    marks = ", ".join("?" for _ in ids)
+def browse_chunks(
+    db: sqlite3.Connection, record_ids: list[str], after: str | None, before: str | None, offset: int, limit: int,
+) -> tuple[list[tuple[sqlite3.Row, sqlite3.Row]], int | None]:
+    predicate, args = document_scope("paper", record_ids, after, before)
+    rows = db.execute(
+        f"""SELECT c.* FROM chunks c JOIN documents d ON d.id = c.document_id
+            WHERE {predicate} ORDER BY d.id, c.ordinal LIMIT ? OFFSET ?""",
+        (*args, limit + 1, offset),
+    ).fetchall()
+    next_offset = offset + limit if len(rows) > limit else None
+    return _with_documents(db, rows[:limit]), next_offset
+
+
+_VECTOR_READY = """
+    c.vector_model = ? AND c.vector IS NOT NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM chunks p WHERE p.document_id = c.document_id
+        AND (p.vector_model IS NULL OR p.vector_model <> ? OR p.vector IS NULL)
+    )
+"""
+_VECTOR_MODELS = (EMBEDDING_MODEL, EMBEDDING_MODEL)
+
+
+def has_vectors(
+    db: sqlite3.Connection, record_ids: list[str] | None, after: str | None, before: str | None,
+) -> bool:
+    predicate, args = document_scope("paper", record_ids, after, before)
     return db.execute(
-        f"""SELECT 1 FROM chunks c WHERE c.document_id IN ({marks}) AND c.vector_model = ?
-            AND NOT EXISTS (SELECT 1 FROM chunks p WHERE p.document_id = c.document_id
-                            AND (p.vector_model IS NULL OR p.vector_model <> ?)) LIMIT 1""",
-        (*ids, EMBEDDING_MODEL, EMBEDDING_MODEL),
+        f"""SELECT 1 FROM chunks c JOIN documents d ON d.id = c.document_id
+            WHERE {predicate} AND {_VECTOR_READY} LIMIT 1""",
+        (*args, *_VECTOR_MODELS),
     ).fetchone() is not None
+
+
+def _similarities(rows, query_vector: list[float], query_norm: float):
+    for row in rows:
+        vector = json.loads(row["vector"])
+        if len(vector) == len(query_vector) and (norm := hypot(*vector)):
+            cosine = sum(a * b for a, b in zip(vector, query_vector)) / (norm * query_norm)
+            yield cosine, -row["id"]
+
+
+def search_chunks(
+    db: sqlite3.Connection, record_ids: list[str] | None, query: str, limit: int,
+    query_vector: list[float] | None, after: str | None, before: str | None,
+) -> tuple[list[tuple[sqlite3.Row, sqlite3.Row]], str]:
+    predicate, args = document_scope("paper", record_ids, after, before)
+    semantic_ids = []
+    if query_vector and (query_norm := hypot(*query_vector)):
+        rows = db.execute(
+            f"""SELECT c.id, c.vector FROM chunks c JOIN documents d ON d.id = c.document_id
+                WHERE {predicate} AND {_VECTOR_READY}""",
+            (*args, *_VECTOR_MODELS),
+        )
+        semantic_ids = [-row_id for _, row_id in nlargest(limit, _similarities(rows, query_vector, query_norm))]
+
+    expression = query_expression(query)
+    lexical_ids = []
+    if len(semantic_ids) < limit and expression:
+        rows = db.execute(
+            f"""SELECT c.id FROM chunk_fts JOIN chunks c ON c.id = chunk_fts.rowid
+                JOIN documents d ON d.id = c.document_id
+                WHERE chunk_fts MATCH ? AND {predicate}
+                ORDER BY bm25(chunk_fts, 2.0, 1.0), c.id LIMIT ?""",
+            (expression, *args, limit),
+        )
+        lexical_ids = [row["id"] for row in rows if row["id"] not in semantic_ids]
+        lexical_ids = lexical_ids[:limit - len(semantic_ids)]
+
+    method = "bm25"
+    if semantic_ids:
+        method = "semantic+bm25" if lexical_ids else "semantic"
+    ranked = [*semantic_ids, *lexical_ids]
+    if not ranked:
+        return [], method
+    marks = ", ".join("?" for _ in ranked)
+    rows = db.execute(
+        f"""SELECT c.* FROM chunks c JOIN documents d ON d.id = c.document_id
+            WHERE {predicate} AND c.id IN ({marks})""",
+        (*args, *ranked),
+    )
+    hits = {row["id"]: row for row in rows}
+    return _with_documents(db, (hits[identifier] for identifier in ranked if identifier in hits)), method
 
 
 def general_excerpt(db: sqlite3.Connection, document_id: str, query: str) -> str | None:

@@ -19,18 +19,22 @@ python -m pip install -r requirements.txt
 ├── utils/                         # 智能体运行代码
 │   ├── agent.py                   # 工具调用与对话历史
 │   ├── config.py                  # 配置与环境变量读取
+│   ├── document.py                # 共用文档片段类型
 │   ├── llm.py                     # 模型接口与流式响应
 │   ├── reasoning.py               # 思路摘要解析
 │   ├── terminal.py                # 终端对话渲染
-│   └── tools/                     # 搜索、原文读取和知识库工具
-│       ├── arxiv.py               # arXiv 论文搜索
-│       ├── arxiv_fulltext.py      # 按版本读取论文原文
-│       ├── current_time.py        # 当前时间与时区换算
-│       ├── google.py              # Google 网页与新闻搜索
-│       ├── rag.py                 # 三级知识检索与按需入库
-│       ├── knowledge.py           # SQLite 存储与索引
+│   ├── tools/                     # 模型工具与共享工具
+│   │   ├── arxiv.py               # arXiv 论文搜索
+│   │   ├── arxiv_fulltext.py      # 按版本读取论文原文
+│   │   ├── current_time.py        # 当前时间与时区换算
+│   │   ├── google.py              # Google 网页与新闻搜索
+│   │   ├── local_file.py          # 读取用户指定的本地文件
+│   │   ├── retrieval.py           # 检索式构造、向量生成与重排
+│   │   └── rag.py                 # 知识库工具入口
+│   └── rag/                       # 三类知识库的实现
+│       ├── service.py             # 独立检索、论文关联与按需入库
+│       ├── knowledge.py           # SQLite 存储、BM25 与向量检索
 │       ├── chunking.py            # 递归切片与来源定位
-│       ├── retrieval.py           # 检索式构造、向量生成与重排
 │       └── import_knowledge.py    # 导入 JSONL 或 LitSearch 语料
 ├── tools/                         # 仓库工具与测试
 ├── docs/                          # 项目文档

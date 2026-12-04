@@ -9,10 +9,10 @@ tools:
 
 rag:
   enabled: false
-  levels:
-    general: true
-    paper_metadata: true
-    paper_fulltext: true
+  collections:
+    general: true         # 通用知识，BM25
+    paper_metadata: true  # 论文标题摘要，BM25
+    paper_fulltext: true  # 论文正文，语义优先
   google_search: false  # 需要 SERPAPI_API_KEY
   db_path: .rag/knowledge.sqlite3
   freshness:

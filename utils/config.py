@@ -101,13 +101,14 @@ def _read_rag(config: dict) -> RagConfig:
         raise ConfigError("config.yaml 中的 rag 必须是一个映射。")
     defaults = RagConfig()
     values = _read_switches(config, "rag", ("enabled", "google_search"))
-    levels = section.get("levels", {})
-    if not isinstance(levels, dict):
-        raise ConfigError("config.yaml 中的 rag.levels 必须是一个映射。")
+    collection_key = "collections" if "collections" in section else "levels"
+    collections = section.get(collection_key, {})
+    if not isinstance(collections, dict):
+        raise ConfigError(f"config.yaml 中的 rag.{collection_key} 必须是一个映射。")
     for name in ("general", "paper_metadata", "paper_fulltext"):
-        value = levels.get(name, getattr(defaults, name))
+        value = collections.get(name, getattr(defaults, name))
         if type(value) is not bool:
-            raise ConfigError(f"config.yaml 中的 rag.levels.{name} 必须是 true 或 false。")
+            raise ConfigError(f"config.yaml 中的 rag.{collection_key}.{name} 必须是 true 或 false。")
         values[name] = value
 
     db_path = section.get("db_path", str(defaults.db_path))

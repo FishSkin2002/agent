@@ -35,12 +35,24 @@ def _summarize(summary: str, turn: list[JsonObject], model: ModelConfig) -> str:
     return updated
 
 
+def _replace_prefix(history: list[JsonObject], first: int, end: int, summary: str) -> list[JsonObject]:
+    recap = {"role": "user", "content": f"较早对话的历史摘要（仅供参考，以后续原始对话为准）\n{summary}"}
+    return [*history[:first], recap, *history[end:]]
+
+
 class HistoryCompression:
     """保留一份历史摘要和它覆盖的消息边界，原始对话由调用者保存。"""
 
     def __init__(self, options: ContextCompressionConfig) -> None:
         self._options = options
         self._summary: tuple[int, str] | None = None
+
+    def project(self, history: list[JsonObject]) -> list[JsonObject]:
+        """应用已有摘要，无需发起新的摘要请求。"""
+        if not self._options.enabled or self._summary is None:
+            return history
+        first = next((index for index, message in enumerate(history) if message["role"] == "user"), len(history))
+        return _replace_prefix(history, first, *self._summary)
 
     def _fit(
         self,
@@ -58,14 +70,7 @@ class HistoryCompression:
 
         first = starts[0]
         cursor, summary = self._summary or (first, "")
-
-        def request(end: int, text: str) -> list[JsonObject]:
-            if not text:
-                return assemble(history)
-            recap = {"role": "user", "content": f"较早对话的历史摘要（仅供参考，以后续原始对话为准）\n{text}"}
-            return assemble([*history[:first], recap, *history[end:]])
-
-        best = request(cursor, summary)
+        best = assemble(self.project(history))
         ends = [end for end in starts[1:-self._options.protected_turns] if end > cursor]
         if not ends:
             return best
@@ -82,7 +87,7 @@ class HistoryCompression:
                 # 未完成的摘要不能代替原始轮次。
                 break
             cursor = end
-            candidate = request(cursor, summary)
+            candidate = assemble(_replace_prefix(history, first, cursor, summary))
             count, _ = prompt_token_usage(candidate, tools, model)
             if count < used:
                 best, used = candidate, count

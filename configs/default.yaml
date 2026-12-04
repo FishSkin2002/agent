@@ -1,6 +1,5 @@
-# 8 GiB 显存的本地部署优先使用 Qwen3-VL-2B-Thinking 或 Qwen3-VL-2B-Instruct。
 model: deepseek-flash
-local_model_url: http://127.0.0.1:8000/v1  # 本地 Qwen 的兼容 API，启动方式见 docs/local-qwen.md
+model_context_window: null  # DeepSeek 上下文预算，单位为 Token，null 使用模型容量
 
 tools:
   arxiv: true  # 改成 false 关闭 arXiv 检索

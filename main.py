@@ -1,7 +1,7 @@
 import argparse
 import sys
 
-from utils.agent import stream_turn
+from utils.agent import next_context_usage, stream_turn
 from utils.config import Config, ConfigError, load_config
 from utils.context_compression import HistoryCompression
 from utils.llm import JsonObject, ModelError, context_window
@@ -13,17 +13,15 @@ def _chat(config: Config) -> int:
     messages: list[JsonObject] = []
     retained_knowledge: dict[str, JsonObject] = {}
     history_compression = HistoryCompression(config.context_management.compression)
-    used: int | None = 0
     limit = context_window(config.model)
-
-    def update_context_usage(tokens: int | None) -> None:
-        nonlocal used
-        used = tokens
 
     print("输入 /exit 或按 Ctrl+D 退出。")
     if config.rag.enabled and config.context_management.rag_knowledge:
         print("输入 /end-task 结束当前研究并清空保留的证据。")
     while True:
+        used, reported_limit = next_context_usage(messages, config, retained_knowledge, history_compression)
+        if limit is None:
+            limit = reported_limit
         print_message_header("用户", context=(used, limit))
         try:
             prompt = input().strip()
@@ -50,7 +48,6 @@ def _chat(config: Config) -> int:
                 arxiv_fulltext_enabled=config.arxiv_fulltext_enabled,
                 google_search_enabled=config.google_search_enabled,
                 local_files=mentioned_local_files(prompt),
-                on_context_usage=update_context_usage,
                 context_management=config.context_management, retained_knowledge=retained_knowledge,
                 history_compression=history_compression, context_limit=limit,
             )

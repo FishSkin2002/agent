@@ -54,10 +54,14 @@ LitSearch 的 `--fulltext` 选项建立本地正文关键词索引。arXiv 原�
 
 ```bash
 python eval_litsearch.py --mode bm25 --limit 10
-python eval_litsearch.py --mode agent --limit 10 --output .litsearch/agent-preview.json
+python eval_litsearch.py --mode single-step --limit 10
+python eval_litsearch.py --mode agent --max-searches 5 --limit 10 --output .litsearch/agent-preview.json
 ```
 
-- `--mode bm25` 使用原始问题做本地检索。`--mode agent` 使用 `config.yaml` 中的模型准备检索参数，也是默认模式。
+- `--mode agent` 是默认模式，用完整检索循环和 Agent 提交的排名评分。`--max-searches` 默认每题最多 5 次工具调用。
+- `--mode single-step` 运行单步模型基线。`--mode bm25` 使用原始问题做本地检索。
 - `--data-dir` 指定包含 `query/` 和 `corpus_clean/` 的 LitSearch 数据目录，默认 `.litsearch`。
 - `--limit` 只测前 N 道题，省略时测评全部问题。
 - `--output` 将逐题结果写入指定的 JSON 文件。测评摘要会输出到终端。
+
+数据准备和指标定义见 [LitSearch 测评文档](docs/litsearch.md)。

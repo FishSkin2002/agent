@@ -1,5 +1,4 @@
 /.env
-/.litsearch/
 /models/
 __pycache__/
 /.rag/

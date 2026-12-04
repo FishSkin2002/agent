@@ -47,32 +47,23 @@ python -m pip install -r requirements.txt
 
 ### `main.py`
 
-在终端启动论文检索智能体。模型、工具和 RAG 开关读取 [config.yaml](config.yaml)。
+在终端启动论文检索智能体。直接运行会进入多轮对话，输入 `/exit` 或按 `Ctrl+D` 退出。模型、工具和 RAG 开关读取 [config.yaml](config.yaml)。
 
 ```bash
 python main.py
-python main.py "找几篇关于零样本稠密检索的论文"
 ```
 
-| 参数 | 说明 |
-| --- | --- |
-| `prompt` | 可选的单轮问题。传入时回答一次后退出，省略时进入多轮对话。多轮对话用 `/exit` 或 `Ctrl+D` 结束。 |
-| `-h`、`--help` | 显示命令行帮助。 |
+可选参数 `prompt` 是带引号的单轮问题，例如 `python main.py "找几篇关于零样本稠密检索的论文"`。回答一次后退出。
 
 ### `eval_litsearch.py`
 
-测评论文检索并在终端输出评分摘要。脚本会自动检查并下载缺失的 LitSearch 数据，默认保存在 `.litsearch/`。测评方式见 [LitSearch 测评文档](docs/litsearch.md)。
+直接运行会自动补齐 `.litsearch/` 中缺失的数据，使用 [config.yaml](config.yaml) 中配置的模型完成全量测评，并在终端输出评分摘要。测评方式见 [LitSearch 测评文档](docs/litsearch.md)。
 
 ```bash
-python eval_litsearch.py --mode bm25 --limit 10
-python eval_litsearch.py --mode agent --max-searches 5 --limit 10 --output .litsearch/agent-report.json
+python eval_litsearch.py
 ```
 
-| 参数 | 说明 |
+| 可选参数 | 说明 |
 | --- | --- |
-| `--mode {agent,single-step,bm25}` | `agent` 运行完整工具调用循环，`single-step` 使用单步模型检索基线，`bm25` 按原始问题做本地关键词检索。默认 `agent`。 |
-| `--data-dir PATH` | LitSearch 数据目录，默认 `.litsearch/`。脚本会自动将缺失文件下载到该目录。 |
-| `--max-searches N` | `agent` 模式每题的检索工具调用上限，默认 5。 |
-| `--limit N` | 只评测数据集前 N 道问题，省略时评测全部。 |
+| `--limit N` | 只评测数据集前 N 道问题。 |
 | `--output PATH` | 将包含逐题结果的 JSON 报告写到指定路径。 |
-| `-h`、`--help` | 显示命令行帮助。 |

@@ -37,6 +37,7 @@ class RetrievalOptions:
 class ModelConfig:
     name: str = DEEPSEEK_MODEL
     local_url: str = DEFAULT_LOCAL_URL
+    context_window: int | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,10 @@ def _read_model(config: dict) -> ModelConfig:
     if name not in CHAT_MODELS:
         raise ConfigError(f"model 可选 {'、'.join(CHAT_MODELS)}。")
 
+    window = config.get("model_context_window")
+    if window is not None and (type(window) is not int or window <= 0):
+        raise ConfigError("model_context_window 必须为正整数或 null。")
+
     local_url = config.get("local_model_url", DEFAULT_LOCAL_URL)
     error_message = f"local_model_url 必须是有效的 HTTP 或 HTTPS API 地址，例如 {DEFAULT_LOCAL_URL}。"
     if not isinstance(local_url, str):
@@ -112,7 +117,7 @@ def _read_model(config: dict) -> ModelConfig:
         or port == 0 or parts.username is not None or parts.query or parts.fragment
     ):
         raise ConfigError(error_message)
-    return ModelConfig(name=name, local_url=local_url)
+    return ModelConfig(name=name, local_url=local_url, context_window=window)
 
 
 def _read_rag(config: dict) -> RagConfig:

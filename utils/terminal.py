@@ -42,7 +42,7 @@ def print_message_header(role: str, *, context: tuple[int | None, int | None] | 
     header.append(f" {role} ", style=f"bold black on {background}")
     if context is not None:
         used, limit = (f"{value:,}" if value is not None else "未知" for value in context)
-        header.append(f"  上下文占用 {used} / {limit} tokens", style="dim")
+        header.append(f"  下轮已有输入 {used} / {limit} tokens", style="dim")
     console.print(header)
 
 

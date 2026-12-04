@@ -5,9 +5,9 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Literal
 
-from .config import DEEPSEEK_MODEL, ContextManagementConfig, ModelConfig, RagConfig, RetrievalOptions
+from .config import DEEPSEEK_MODEL, Config, ContextManagementConfig, ModelConfig, RagConfig, RetrievalOptions
 from .context_compression import HistoryCompression
-from .llm import JsonObject, ModelError, merge_tool_call, stream_completion
+from .llm import JsonObject, ModelError, merge_tool_call, prompt_token_usage, stream_completion
 from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, iter_arxiv_search
 from .tools.arxiv_fulltext import ARXIV_READ_TOOL, READ_ARXIV, read_arxiv_paper
 from .tools.current_time import CURRENT_TIME, CURRENT_TIME_TOOL, get_current_time
@@ -17,8 +17,8 @@ from .tools.rag import (
     ARXIV_PASSAGES_TOOL, SEARCH_KNOWLEDGE, knowledge_instruction, knowledge_tool, read_arxiv_passages, search_knowledge,
 )
 from .tools.task_knowledge import (
-    FINISH_RESEARCH_TASK_TOOL, RELEASE_KNOWLEDGE, RELEASE_KNOWLEDGE_TOOL, RETAIN_KNOWLEDGE, RETAIN_KNOWLEDGE_TOOL,
-    TASK_KNOWLEDGE_INSTRUCTION, TurnKnowledge,
+    FINISH_RESEARCH_TASK, FINISH_RESEARCH_TASK_TOOL, RELEASE_KNOWLEDGE, RELEASE_KNOWLEDGE_TOOL, RETAIN_KNOWLEDGE,
+    RETAIN_KNOWLEDGE_TOOL, TASK_KNOWLEDGE_INSTRUCTION, TurnKnowledge,
 )
 
 
@@ -51,10 +51,42 @@ def _stream_search(function: JsonObject, options: RetrievalOptions) -> Generator
         return {"error": str(error)}
 
 
-def _rag_tools(options: RagConfig, retrieval: RetrievalOptions) -> list[tuple[JsonObject, Callable, int]]:
-    if options.enabled and (options.general or options.paper_metadata or options.paper_fulltext):
-        return [(knowledge_tool(options, retrieval), partial(search_knowledge, options=options, retrieval=retrieval), 3)]
-    return []
+def _configure_turn(
+    config: Config, knowledge: TurnKnowledge, local_files: tuple[str, ...] = (),
+) -> tuple[list[tuple[JsonObject, Callable, int]], str, set[str]]:
+    rag, retrieval = config.rag, config.retrieval
+    configured: list[tuple[JsonObject, Callable, int]] = []
+    instruction = ""
+    recall_tools: set[str] = set()
+    arxiv_passages = config.arxiv_fulltext_enabled and rag.enabled and rag.paper_fulltext
+    if config.arxiv_enabled:
+        configured.append((arxiv_tool(retrieval), partial(_stream_search, options=retrieval), MAX_SEARCHES_PER_TURN))
+    if rag.enabled and (rag.general or rag.paper_metadata or rag.paper_fulltext):
+        configured.append((knowledge_tool(rag, retrieval), partial(search_knowledge, options=rag, retrieval=retrieval), 3))
+        instruction = knowledge_instruction(rag, arxiv_passages=arxiv_passages)
+        if config.context_management.rag_knowledge:
+            instruction += "\n\n" + TASK_KNOWLEDGE_INSTRUCTION
+            recall_tools.add(SEARCH_KNOWLEDGE)
+            if arxiv_passages:
+                recall_tools.add(READ_ARXIV)
+            configured.extend([
+                (RETAIN_KNOWLEDGE_TOOL, knowledge.retain_knowledge, 5),
+                (RELEASE_KNOWLEDGE_TOOL, knowledge.release_knowledge, 5),
+                (FINISH_RESEARCH_TASK_TOOL, knowledge.finish_research_task, 1),
+            ])
+    if config.google_search_enabled:
+        tool, search = google_tool(rag)
+        configured.append((tool, search, 2))
+    if local_files:
+        tool, read_file = local_file_tool(local_files, rag)
+        configured.append((tool, read_file, 2 * len(local_files)))
+    if arxiv_passages:
+        configured.append((ARXIV_PASSAGES_TOOL, partial(read_arxiv_passages, options=rag), 5))
+    elif config.arxiv_fulltext_enabled:
+        configured.append((ARXIV_READ_TOOL, read_arxiv_paper, 5))
+    if config.current_time_enabled:
+        configured.append((CURRENT_TIME_TOOL, get_current_time, 1))
+    return configured, instruction, recall_tools
 
 
 def _run_tool(function: JsonObject, handler: Callable) -> Generator[Activity, None, JsonObject]:
@@ -99,6 +131,18 @@ def _model_messages(
         system = {**history[0], "content": f"{history[0]['content']}\n\n{instruction}"}
         return [system, *history[1:]]
     return [{"role": "system", "content": instruction}, *history]
+
+
+def next_context_usage(
+    messages: list[JsonObject], config: Config, retained_knowledge: dict[str, JsonObject],
+    history_compression: HistoryCompression,
+) -> tuple[int, int | None]:
+    """统计尚未加入用户新问题时的下轮模型输入。"""
+    knowledge = TurnKnowledge(retained_knowledge)
+    configured, instruction, recall_tools = _configure_turn(config, knowledge)
+    history = history_compression.project(messages)
+    request = _model_messages(history, len(history), instruction, knowledge.notes if recall_tools else {})
+    return prompt_token_usage(request, [tool for tool, _, _ in configured], config.model)
 
 
 def _prune_turn(turn: list[JsonObject], discarded_calls: set[str], *, clear_reasoning: bool) -> list[JsonObject]:
@@ -146,53 +190,28 @@ def stream_turn(
     """流式输出本轮，在成功结束后更新对话历史和调用者提供的研究笔记。"""
     history = messages.copy()
     turn: list[JsonObject] = []
-    configured = _rag_tools(rag, retrieval)
-    rag_available = bool(configured)
-    manage_rag_knowledge = rag_available and context_management.rag_knowledge
-    arxiv_passages = arxiv_fulltext_enabled and rag.enabled and rag.paper_fulltext
-    knowledge = TurnKnowledge(retained_knowledge if manage_rag_knowledge else None)
-    instruction = knowledge_instruction(rag, arxiv_passages=arxiv_passages) if rag_available else ""
-    recall_tools = set()
-    scoped_tools = set()
-    if manage_rag_knowledge:
-        instruction += "\n\n" + TASK_KNOWLEDGE_INSTRUCTION
-        recall_tools.add(SEARCH_KNOWLEDGE)
-        if arxiv_passages:
-            recall_tools.add(READ_ARXIV)
-        knowledge_tools = [
-            (RETAIN_KNOWLEDGE_TOOL, knowledge.retain_knowledge, 5),
-            (RELEASE_KNOWLEDGE_TOOL, knowledge.release_knowledge, 5),
-            (FINISH_RESEARCH_TASK_TOOL, knowledge.finish_research_task, 1),
-        ]
-        configured.extend(knowledge_tools)
-        scoped_tools = recall_tools | {tool["function"]["name"] for tool, _, _ in knowledge_tools}
-    if google_search_enabled:
-        tool, search = google_tool(rag)
-        configured.append((tool, search, 2))
-    if local_files:
-        file_tool, read_file = local_file_tool(local_files, rag)
-        configured.append((file_tool, read_file, 2 * len(local_files)))
-    if arxiv_fulltext_enabled:
-        if arxiv_passages:
-            configured.append((ARXIV_PASSAGES_TOOL, partial(read_arxiv_passages, options=rag), 5))
-        else:
-            configured.append((ARXIV_READ_TOOL, read_arxiv_paper, 5))
-    if current_time_enabled:
-        configured.append((CURRENT_TIME_TOOL, get_current_time, 1))
+    config = Config(
+        arxiv_enabled=arxiv_enabled, retrieval=retrieval, model=model, current_time_enabled=current_time_enabled,
+        rag=rag, arxiv_fulltext_enabled=arxiv_fulltext_enabled, google_search_enabled=google_search_enabled,
+        context_management=context_management,
+    )
+    knowledge = TurnKnowledge(retained_knowledge)
+    configured, instruction, recall_tools = _configure_turn(config, knowledge, local_files)
+    manage_rag_knowledge = bool(recall_tools)
+    scoped_tools = recall_tools | {RETAIN_KNOWLEDGE, RELEASE_KNOWLEDGE, FINISH_RESEARCH_TASK} if recall_tools else set()
     handlers = {tool["function"]["name"]: handler for tool, handler, _ in configured}
     remaining = {tool["function"]["name"]: limit for tool, _, limit in configured}
     tools = [tool for tool, _, _ in configured]
-    if arxiv_enabled:
-        tools.insert(0, arxiv_tool(retrieval))
-        remaining[SEARCH_ARXIV] = MAX_SEARCHES_PER_TURN
     has_text = False
-    had_notes = bool(knowledge.notes)
+    had_notes = manage_rag_knowledge and bool(knowledge.notes)
     scoped_calls: set[str] = set()
     retain_calls: set[str] = set()
 
     def assemble(projected_history: list[JsonObject]) -> list[JsonObject]:
         user_index = max(0, len(projected_history) - 1)
-        return _model_messages([*projected_history, *turn], user_index, instruction, knowledge.notes)
+        return _model_messages(
+            [*projected_history, *turn], user_index, instruction, knowledge.notes if manage_rag_knowledge else {},
+        )
 
     while True:
         can_call_tools = any(remaining.values())
@@ -278,7 +297,7 @@ def stream_turn(
                 remaining[name] -= 1
                 if name == SEARCH_ARXIV:
                     yield Activity("tool", f"{SEARCH_ARXIV}（arXiv 论文检索）")
-                    result = yield from _stream_search(function, retrieval)
+                    result = yield from handlers[name](function)
                 else:
                     result = yield from _run_tool(function, handlers[name])
             elif name != SEARCH_ARXIV:

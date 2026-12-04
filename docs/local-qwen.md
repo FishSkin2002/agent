@@ -53,7 +53,7 @@ vllm serve ./models/Qwen3-VL-2B-Instruct \
 
 Thinking 版的推理内容以淡色多行展开，Instruct 版会生成简短的思路摘要。调用工具时显示一行淡色提示和工具名。 [vLLM 推理流](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)
 
-交互式对话按收到的顺序显示思考、工具调用和回复，并在每次输入前显示上下文占用。占用取上一轮最后一次对话模型请求的输入和输出 token 总数。上限读取本地 vLLM 服务为所选模型返回的 `max_model_len`，对应启动时的 `--max-model-len`。服务缺少用量或上限时，对应位置显示「未知」。
+交互式对话按收到的顺序显示思考、工具调用和回复。每次输入前，终端显示下轮已经准备好的输入 Token 数，新问题在实际发送时计入。上限读取本地 vLLM 服务为所选模型返回的 `max_model_len`，对应启动时的 `--max-model-len`。分词接口不可用时使用估算，上限无法读取时显示「未知」。
 
 将 `configs/default.yaml` 复制为 `configs/qwen.yaml`，在该文件中选择正在运行的模型。服务使用其他地址时，调整 `local_model_url`。
 

@@ -11,6 +11,8 @@ from .reasoning import SUMMARY_INSTRUCTION, SummaryStream
 
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 DEEPSEEK_CONTEXT_WINDOW = 1_048_576
+DEEPSEEK_THINKING_OUTPUT = 65_536
+DEEPSEEK_DEFAULT_OUTPUT = 8_192
 JsonObject = dict[str, Any]
 
 
@@ -38,7 +40,7 @@ def merge_tool_call(calls: dict[int, JsonObject], fragment: JsonObject) -> None:
 
 def context_window(model: ModelConfig) -> int | None:
     if model.name == DEEPSEEK_MODEL:
-        return DEEPSEEK_CONTEXT_WINDOW
+        return min(model.context_window or DEEPSEEK_CONTEXT_WINDOW, DEEPSEEK_CONTEXT_WINDOW)
 
     try:
         with urlopen(f"{model.local_url}/models", timeout=2) as response:
@@ -149,6 +151,15 @@ def stream_completion(
         payload["stream_options"] = {"include_usage": True}
     if is_deepseek:
         payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
+        if model.context_window is not None:
+            used, _ = prompt_token_usage(messages, tools, model)
+            window = min(model.context_window, DEEPSEEK_CONTEXT_WINDOW)
+            available = window - used
+            if available <= 0:
+                raise ContextLimitError(f"当前输入已占满配置的上下文预算（{window:,} tokens）。")
+            default_output = DEEPSEEK_THINKING_OUTPUT if thinking else DEEPSEEK_DEFAULT_OUTPUT
+            if available < default_output:
+                payload["max_tokens"] = available
     if tools:
         payload.update(tools=tools, tool_choice=tool_choice)
 

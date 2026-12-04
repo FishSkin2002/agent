@@ -6,7 +6,7 @@
 
 ```bash
 conda activate agent
-python -m pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu130
+python -m pip install -r requirements.txt 'vllm==0.33.0' --extra-index-url https://download.pytorch.org/whl/cu130
 ```
 
 ## 下载权重

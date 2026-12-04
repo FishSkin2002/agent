@@ -1,13 +1,20 @@
 import json
 import unittest
+from io import BytesIO
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 from utils import agent, config
 from utils.config import RetrievalOptions
 from utils.tools import arxiv, retrieval
+
+
+def embedding_response(vectors):
+    data = [{"index": index, "embedding": vector} for index, vector in enumerate(vectors)]
+    return BytesIO(json.dumps({"data": list(reversed(data))}).encode())
 
 
 class RetrievalTests(unittest.TestCase):
@@ -103,73 +110,116 @@ class RetrievalTests(unittest.TestCase):
         ]
         options = RetrievalOptions(hyde=True)
         preparation = {"hypothetical_abstract": hypothetical}
-        with patch.object(arxiv, "_query_arxiv", return_value=papers) as fetch, patch.object(
-            retrieval, "_embedding_model",
-        ) as model:
-            model.return_value.embed.return_value = [(1, 0), (0, 1), (1, 0)]
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True), patch.object(
+            config, "ENV_FILE", Path(directory) / ".env",
+        ), patch.object(arxiv, "_query_arxiv", return_value=papers) as fetch, patch.object(
+            retrieval, "urlopen", return_value=embedding_response([(1, 0), (0, 1), (1, 0)]),
+        ) as embed:
+            base_url = "https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+            config.ENV_FILE.write_text(
+                f"DASHSCOPE_API_KEY='test-key'\nDASHSCOPE_BASE_URL={base_url}/\n", encoding="utf-8",
+            )
             result = arxiv.retrieve_arxiv(
                 query, max_results=1, options=options, preparation=preparation,
             )
             fetch.assert_called_once_with(query, arxiv.HYDE_CANDIDATES, "relevance")
             self.assertEqual(result, {
-                "papers": [papers[1]], "retrieval_steps": ["bge_rerank"],
+                "papers": [papers[1]], "retrieval_steps": ["hyde_rerank"],
             })
             self.assertNotIn(hypothetical, json.dumps(result))
-            model.return_value.embed.assert_called_once_with([
-                hypothetical, "Salinity\nOcean chemistry.", "Retrieval\nDense search.",
-            ])
+            embed.assert_called_once()
+            request = embed.call_args.args[0]
+            self.assertEqual(request.full_url, base_url + "/embeddings")
+            self.assertEqual(request.get_method(), "POST")
+            self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
+            self.assertEqual(json.loads(request.data), {
+                "model": "text-embedding-v4",
+                "encoding_format": "float",
+                "input": [hypothetical, "Salinity\nOcean chemistry.", "Retrieval\nDense search."],
+            })
 
             fetch.reset_mock()
             fetch.return_value = papers[:1]
-            model.reset_mock()
+            embed.reset_mock()
             result = arxiv.retrieve_arxiv(
                 query, max_results=1, sort_by="submittedDate", options=options, preparation=preparation,
             )
             fetch.assert_called_once_with(query, 1, "submittedDate")
             self.assertEqual(result, {"papers": papers[:1], "retrieval_steps": []})
-            model.assert_not_called()
+            embed.assert_not_called()
 
             fetch.reset_mock()
             fetch.return_value = papers
             result = arxiv.retrieve_arxiv(query, max_results=1, options=options)
             fetch.assert_called_once_with(query, arxiv.HYDE_CANDIDATES, "relevance")
             self.assertEqual(result, {"papers": papers[:1], "retrieval_steps": []})
-            model.assert_not_called()
+            embed.assert_not_called()
 
     def test_default_top_ten_is_selected_after_reranking_the_candidate_pool(self):
         options = RetrievalOptions(rewrite=True, expand=True, hyde=True)
         preparation = {"rewrite": ["dense retrieval"], "expand": [["document embeddings"]]}
-        papers = [{"title": f"Paper {index}", "abstract": f"Abstract {index}"} for index in range(12)]
+        papers = [{"title": f"Paper {index}", "abstract": f"Abstract {index}"} for index in range(20)]
         expected_query = '(all:"dense retrieval") OR (all:"document embeddings")'
-        with patch.object(arxiv, "_query_arxiv", return_value=papers) as fetch, patch.object(
-            arxiv, "rank_passages", return_value=list(reversed(range(len(papers)))),
-        ) as rank:
+        responses = [
+            embedding_response([(1, 0)] + [(0, 1)] * 9),
+            embedding_response([(0, 1)] * 10),
+            embedding_response([(1, 0)]),
+        ]
+        with TemporaryDirectory() as directory, patch.dict(
+            "os.environ", {"DASHSCOPE_API_KEY": "test-key"}, clear=True,
+        ), patch.object(
+            config, "ENV_FILE", Path(directory) / ".env",
+        ), patch.object(arxiv, "_query_arxiv", return_value=papers) as fetch, patch.object(
+            retrieval, "urlopen", side_effect=responses,
+        ) as embed:
             lexical = arxiv.retrieve_arxiv("all:search", options=options, preparation=preparation)
             fetch.assert_called_once_with(expected_query, arxiv.HYDE_CANDIDATES, "relevance")
             self.assertEqual(lexical["papers"], papers[:10])
-            rank.assert_not_called()
+            embed.assert_not_called()
 
             fetch.reset_mock()
             preparation["hypothetical_abstract"] = "Dense retrieval for scholarly documents."
             ranked = arxiv.retrieve_arxiv("all:search", options=options, preparation=preparation)
             fetch.assert_called_once_with(expected_query, arxiv.HYDE_CANDIDATES, "relevance")
-            rank.assert_called_once_with(preparation["hypothetical_abstract"], [
-                f"{paper['title']}\n{paper['abstract']}" for paper in papers
+            requests = [call.args[0] for call in embed.call_args_list]
+            self.assertEqual(
+                {request.full_url for request in requests},
+                {"https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings"},
+            )
+            batches = [json.loads(request.data)["input"] for request in requests]
+            self.assertEqual([len(batch) for batch in batches], [10, 10, 1])
+            passages = [f"{paper['title']}\n{paper['abstract']}" for paper in papers]
+            self.assertEqual([text for batch in batches for text in batch], [
+                preparation["hypothetical_abstract"], *passages,
             ])
-            self.assertEqual(ranked["papers"], list(reversed(papers))[:10])
-            self.assertEqual(ranked["retrieval_steps"], ["rewrite", "expand", "bge_rerank"])
+            self.assertEqual(ranked["papers"], [papers[-1], *papers[:9]])
+            self.assertEqual(ranked["retrieval_steps"], ["rewrite", "expand", "hyde_rerank"])
 
     def test_embedding_failure_keeps_lexical_results(self):
-        papers = [{"title": "First", "abstract": "Alpha"}, {"title": "Second", "abstract": "Beta"}]
-        with patch.object(arxiv, "_query_arxiv", return_value=papers), patch.object(
-            arxiv, "rank_passages", side_effect=retrieval.EmbeddingError("模型加载失败。")
-        ):
-            result = arxiv.retrieve_arxiv(
-                "all:retrieval", max_results=1, options=RetrievalOptions(hyde=True),
-                preparation={"hypothetical_abstract": "Hypothesis"},
-            )
+        papers = [
+            {"title": f"Paper {index}", "abstract": f"Abstract {index}"} for index in range(10)
+        ]
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True), patch.object(
+            config, "ENV_FILE", Path(directory) / ".env",
+        ), patch.object(arxiv, "_query_arxiv", return_value=papers), patch.object(
+            retrieval, "urlopen", side_effect=[
+                embedding_response([(1, 0)] * 10),
+                HTTPError(retrieval.DEFAULT_DASHSCOPE_BASE_URL, 429, "Too Many Requests", {}, BytesIO()),
+            ],
+        ) as embed:
+            options = RetrievalOptions(hyde=True)
+            preparation = {"hypothetical_abstract": "Hypothesis"}
+            missing = arxiv.retrieve_arxiv("all:retrieval", 1, options=options, preparation=preparation)
+            self.assertEqual(missing["papers"], papers[:1])
+            self.assertIn("DASHSCOPE_API_KEY", missing["notes"][0])
+            embed.assert_not_called()
+
+            config.ENV_FILE.write_text("DASHSCOPE_API_KEY=test-key\n", encoding="utf-8")
+            result = arxiv.retrieve_arxiv("all:retrieval", 1, options=options, preparation=preparation)
+            self.assertEqual(embed.call_count, 2)
         self.assertEqual(result["papers"], papers[:1])
         self.assertEqual(result["retrieval_steps"], [])
+        self.assertIn("HTTP 429", result["notes"][0])
         self.assertIn("按 arXiv 检索顺序返回", result["notes"][0])
 
     def test_tool_reports_each_query_before_sending_it(self):

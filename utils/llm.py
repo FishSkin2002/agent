@@ -1,16 +1,13 @@
 import json
-import os
 from collections.abc import Iterator
 from http.client import HTTPException
-from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from .config import DEEPSEEK_MODEL, QWEN_INSTRUCT_MODELS, ModelConfig
+from .config import DEEPSEEK_MODEL, QWEN_INSTRUCT_MODELS, ConfigError, ModelConfig, read_env
 from .reasoning import SUMMARY_INSTRUCTION, SummaryStream
 
-ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 DEEPSEEK_CONTEXT_WINDOW = 1_048_576
 JsonObject = dict[str, Any]
@@ -58,24 +55,12 @@ def context_window(model: ModelConfig) -> int | None:
 
 
 def _load_api_key() -> str:
-    key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    try:
+        key = read_env("DEEPSEEK_API_KEY")
+    except ConfigError as error:
+        raise ModelError(str(error)) from error
     if key:
         return key
-
-    try:
-        lines = ENV_FILE.read_text(encoding="utf-8-sig").splitlines()
-    except FileNotFoundError:
-        lines = []
-    except (OSError, UnicodeError) as error:
-        raise ModelError("无法读取项目根目录的 .env。") from error
-
-    for line in lines:
-        name, separator, value = line.partition("=")
-        if separator and name.strip() == "DEEPSEEK_API_KEY":
-            key = value.strip().strip("'\"")
-            if key:
-                return key
-
     raise ModelError("请在项目根目录的 .env 中填写 DEEPSEEK_API_KEY。")
 
 

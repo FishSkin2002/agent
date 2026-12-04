@@ -1,16 +1,20 @@
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache
-from math import hypot
-from pathlib import Path
+from http.client import HTTPException
+from math import hypot, isfinite
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
-from ..config import RetrievalOptions
+from ..config import ConfigError, RetrievalOptions, read_env
 from ..llm import JsonObject
 
 
-EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
-EMBEDDING_CACHE_DIR = Path(__file__).resolve().parents[2] / "models"
+EMBEDDING_MODEL = "text-embedding-v4"
+DEFAULT_DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+EMBEDDING_BATCH_SIZE = 10  # text-embedding-v4 的同步请求上限
 
 
 @dataclass(frozen=True)
@@ -79,32 +83,79 @@ def build_search_plan(
     return SearchPlan(search_query, abstract, tuple(steps))
 
 
-@lru_cache(maxsize=1)
-def _embedding_model():
+def _embedding_url(base_url: str) -> str:
+    base_url = base_url.rstrip("/")
+    message = "DASHSCOPE_BASE_URL 必须是百炼的 HTTPS 兼容 API 地址。"
     try:
-        from fastembed import TextEmbedding
-    except ImportError as error:
-        raise EmbeddingError(
-            "HyDE 需要 FastEmbed，请运行 python -m pip install -r requirements.txt。"
-        ) from error
-    return TextEmbedding(
-        model_name=EMBEDDING_MODEL,
-        cache_dir=str(EMBEDDING_CACHE_DIR),
-        providers=["CPUExecutionProvider"],
+        parts = urlsplit(base_url)
+        port = parts.port
+    except ValueError as error:
+        raise EmbeddingError(message) from error
+    if (
+        parts.scheme != "https" or not parts.hostname or port == 0
+        or parts.username is not None or parts.query or parts.fragment
+    ):
+        raise EmbeddingError(message)
+    return f"{base_url}/embeddings"
+
+
+def _embed_batch(texts: list[str], url: str, api_key: str) -> list[list[float]]:
+    payload = {"model": EMBEDDING_MODEL, "input": texts, "encoding_format": "float"}
+    request = Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
     )
+    request.add_unredirected_header("Authorization", f"Bearer {api_key}")
+    try:
+        with urlopen(request, timeout=30) as response:
+            result = json.load(response)
+    except HTTPError as error:
+        error.close()
+        raise EmbeddingError(f"百炼嵌入请求失败（HTTP {error.code}）。") from error
+    except (OSError, HTTPException, ValueError) as error:
+        raise EmbeddingError("百炼嵌入请求失败或响应无法解析。") from error
+
+    data = result.get("data") if isinstance(result, dict) else None
+    if not isinstance(data, list) or len(data) != len(texts):
+        raise EmbeddingError("百炼返回的嵌入向量数量不正确。")
+
+    vectors = {}
+    for item in data:
+        index = item.get("index") if isinstance(item, dict) else None
+        if type(index) is not int or not 0 <= index < len(texts) or index in vectors:
+            raise EmbeddingError("百炼返回的嵌入向量索引不正确。")
+        vector = item.get("embedding")
+        if not isinstance(vector, list) or not vector or not all(
+            type(value) in (int, float) and isfinite(value) for value in vector
+        ):
+            raise EmbeddingError("百炼返回了无效的嵌入向量。")
+        vectors[index] = vector
+    return [vectors[index] for index in range(len(texts))]
 
 
 def rank_passages(hypothetical_abstract: str, passages: list[str]) -> list[int]:
+    if not passages:
+        return []
     try:
-        vectors = list(_embedding_model().embed([hypothetical_abstract, *passages]))
-    except EmbeddingError:
-        raise
-    except Exception as error:
-        raise EmbeddingError("HyDE 本地模型加载或推理失败。") from error
+        api_key = read_env("DASHSCOPE_API_KEY")
+        base_url = read_env("DASHSCOPE_BASE_URL") or DEFAULT_DASHSCOPE_BASE_URL
+    except ConfigError as error:
+        raise EmbeddingError(str(error)) from error
+    if not api_key:
+        raise EmbeddingError("请在环境变量或项目根目录的 .env 中配置 DASHSCOPE_API_KEY。")
 
-    if len(vectors) != len(passages) + 1:
-        raise EmbeddingError("HyDE 返回的向量数量不正确。")
+    url = _embedding_url(base_url)
+    texts = [hypothetical_abstract, *passages]
+    vectors = []
+    for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+        batch = texts[start:start + EMBEDDING_BATCH_SIZE]
+        vectors.extend(_embed_batch(batch, url, api_key))
+
     reference, *candidates = vectors
+    if any(len(candidate) != len(reference) for candidate in candidates):
+        raise EmbeddingError("百炼返回的嵌入向量维度不一致。")
     reference_norm = hypot(*reference)
 
     def score(index: int) -> float:

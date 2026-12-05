@@ -1,0 +1,301 @@
+import hashlib
+import json
+import unittest
+from concurrent.futures import Future
+from contextlib import contextmanager
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+
+from filelock import FileLock
+
+from utils.agent import Activity, stream_turn
+from utils.config import RagConfig
+from utils.document import Passage
+from utils.llm import ModelError
+from utils.rag.chunking import CHUNKER_VERSION
+from utils.rag.knowledge import Document, open_knowledge, save_document
+from utils.rag.vectorization import VectorizationJob, VectorizationSession, resume_vectorization, schedule_vectorization
+from utils.tools.arxiv_fulltext import READ_ARXIV
+from utils.tools.current_time import CURRENT_TIME
+from utils.tools.rag import read_arxiv_passages
+from utils.tools.retrieval import EMBEDDING_BATCH_SIZE, EmbeddingError, embed_texts
+
+
+VERSION = "2402.08954v1"
+PAPER_ID = f"arxiv:{VERSION}"
+URL = f"https://arxiv.org/html/{VERSION}"
+PAPER = {"arxiv_id": VERSION, "title": "Evidence", "abstract": "Abstract", "authors": [], "url": URL}
+PASSAGE = Passage("An important result for the literature review.", "Results", "#S2")
+
+
+def point(index):
+    return {
+        "id": str(index),
+        "payload": {"text": f"Evidence {index}", "heading": "Results", "locator": "#S2"},
+    }
+
+
+def reply(text="Answer"):
+    return iter([{"delta": {"content": text}, "finish_reason": "stop"}])
+
+
+def tool_calls(*calls):
+    return iter([{
+        "delta": {"tool_calls": [
+            {"index": index, "id": str(index), "function": {"name": name, "arguments": json.dumps(arguments)}}
+            for index, (name, arguments) in enumerate(calls)
+        ]},
+        "finish_reason": "tool_calls",
+    }])
+
+
+@contextmanager
+def paper_store(store, embed):
+    with (
+        patch("utils.tools.arxiv_fulltext.lookup_arxiv_paper", return_value=PAPER),
+        patch("utils.rag.service.get_arxiv_fulltext", return_value=(URL, [PASSAGE])),
+        patch("utils.rag.service.QdrantFulltext", return_value=store),
+        patch("utils.rag.vectorization.QdrantFulltext", return_value=store),
+        patch("utils.rag.vectorization.embed_texts", side_effect=embed) as embedding,
+    ):
+        yield embedding
+
+
+class PaperVectorizationTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.options = RagConfig(enabled=True, db_path=Path(directory.name) / "knowledge.sqlite")
+        self.store = Mock()
+        self.store.chunks.return_value = []
+        self.store.missing_vectors.side_effect = lambda version: iter([point(0)])
+
+    def ingest(self, indexing=None):
+        return read_arxiv_passages(VERSION, options=self.options, save_to_kb=True, indexing=indexing)
+
+    def test_timeout_returns_pending_and_duplicate_call_reuses_running_job(self):
+        allow_completion, embedding_started = Event(), Event()
+        indexing = VectorizationSession()
+
+        def embed(texts, *, timeout):
+            embedding_started.set()
+            self.assertTrue(allow_completion.wait(2))
+            return [[1.0] for _ in texts]
+
+        with paper_store(self.store, embed) as embedding:
+            try:
+                with patch("utils.rag.vectorization.SYNC_WAIT_SECONDS", 0.01):
+                    first = self.ingest(indexing)
+                self.assertEqual(first["ingest_status"], "pending")
+                self.assertEqual(first["results"][0]["text"], PASSAGE.text)
+                self.assertTrue(embedding_started.wait(1))
+                job, created = schedule_vectorization(self.options, PAPER_ID)
+                self.assertFalse(created)
+
+                with open_knowledge(self.options.db_path, writable=True) as db, db:
+                    save_document(db, Document("general:1", "general", "Other work", "Independent SQLite writer"))
+                self.assertFalse(job.future.done())
+
+                # The ordinary 20-second budget is restored for this call. Joining uses the running job immediately.
+                duplicate = self.ingest(indexing)
+                self.assertEqual(duplicate["ingest_status"], "pending")
+                self.assertEqual(first["vectorization"]["job_id"], duplicate["vectorization"]["job_id"])
+                self.assertEqual(first["vectorization"]["job_id"], job.id)
+            finally:
+                allow_completion.set()
+                if "job" in locals():
+                    job.future.result(timeout=2)
+            embedding.assert_called_once_with(["Evidence\nResults\nEvidence 0"], timeout=30)
+            self.store.save_vectors.assert_called_once()
+            self.assertEqual(indexing.completed()[job]["status"], "indexed")
+
+    def test_partial_failure_keeps_saved_vectors_for_the_next_attempt(self):
+        points = [point(i) for i in range(EMBEDDING_BATCH_SIZE + 1)]
+        batches = [points[:EMBEDDING_BATCH_SIZE], points[-1:]]
+        self.store.missing_vectors.side_effect = [iter(points), iter(batches[-1]), iter([])]
+
+        def vectors(texts, **kwargs):
+            return [[1.0] for _ in texts]
+
+        supplied = 0
+
+        def embed(texts, **kwargs):
+            nonlocal supplied
+            supplied += 1
+            if supplied == 2:
+                raise EmbeddingError("provider unavailable")
+            return vectors(texts)
+
+        with paper_store(self.store, embed) as embedding:
+            failed = self.ingest()
+            recovered = self.ingest()
+            indexed = self.ingest()
+        self.assertEqual(failed["ingest_status"], "failed")
+        self.assertEqual(failed["vectorization"]["vectors_saved"], EMBEDDING_BATCH_SIZE)
+        self.assertEqual(failed["vectorization"]["error"], "provider unavailable")
+        self.assertEqual(recovered["ingest_status"], "indexed")
+        self.assertEqual(recovered["vectorization"]["vectors_saved"], 1)
+        self.assertEqual(indexed["vectorization"]["vectors_saved"], 0)
+        self.assertEqual(embedding.call_count, 3)
+        self.assertEqual([call.args[0] for call in self.store.save_vectors.call_args_list], batches)
+
+    def test_retry_wait_stays_in_background_with_independent_http_timeout(self):
+        waiting, allow_retry = Event(), Event()
+        failures = [HTTPError("https://example.com", 503, "busy", {}, BytesIO(b"{}")) for _ in range(3)]
+        success = BytesIO(b'{"data":[{"index":0,"embedding":[1.0]}]}')
+        indexing = VectorizationSession()
+
+        def wait(seconds):
+            self.assertEqual(seconds, 60)
+            waiting.set()
+            self.assertTrue(allow_retry.wait(2))
+
+        with (
+            paper_store(self.store, embed_texts),
+            patch("utils.rag.vectorization.SYNC_WAIT_SECONDS", 0.01),
+            patch("utils.tools.retrieval.read_env", side_effect=lambda name: "test-key" if name.endswith("API_KEY") else ""),
+            patch("utils.tools.retrieval.urlopen", side_effect=[*failures, success]) as http,
+            patch("utils.retry.time.sleep", side_effect=wait),
+        ):
+            result = self.ingest(indexing)
+            job, _ = schedule_vectorization(self.options, PAPER_ID)
+            try:
+                self.assertEqual(result["ingest_status"], "pending")
+                self.assertTrue(waiting.wait(1))
+                self.assertFalse(job.future.done())
+            finally:
+                allow_retry.set()
+                completed = job.future.result(timeout=2)
+        self.assertEqual(completed["status"], "indexed")
+        self.assertEqual([call.kwargs["timeout"] for call in http.call_args_list], [30] * 4)
+
+    def test_startup_resumes_interrupted_job_and_detach_does_not_cancel_it(self):
+        indexing = VectorizationSession()
+        let_finish = Event()
+        with open_knowledge(self.options.db_path, writable=True) as db, db:
+            save_document(db, Document(PAPER_ID, "paper", PAPER["title"], PAPER["abstract"]))
+            db.execute(
+                "INSERT INTO paper_vector_jobs(collection, version_id, status) VALUES (?, ?, 'running')",
+                (f"{self.options.qdrant_url}/{self.options.qdrant_collection}/{CHUNKER_VERSION}", PAPER_ID),
+            )
+
+        def embed(texts, **kwargs):
+            self.assertTrue(let_finish.wait(2))
+            return [[1.0] for _ in texts]
+
+        with paper_store(self.store, embed) as embedding:
+            resume_vectorization(self.options)
+            job, created = schedule_vectorization(self.options, PAPER_ID, recover=True)
+            self.assertFalse(created)
+            indexing.track(job)
+            indexing.clear()
+            self.assertFalse(job.future.cancelled())
+            let_finish.set()
+            result = job.future.result(timeout=2)
+        self.assertEqual(result["status"], "indexed")
+        self.assertEqual(result["vectors_saved"], 1)
+        self.assertEqual(indexing.completed(), {})
+        embedding.assert_called_once()
+        with open_knowledge(self.options.db_path) as db:
+            self.assertEqual(tuple(db.execute("SELECT status, vectors_saved FROM paper_vector_jobs").fetchone()),
+                             ("indexed", 1))
+
+    def test_worker_uses_the_result_committed_by_another_process_holding_the_lock(self):
+        collection = f"{self.options.qdrant_url}/{self.options.qdrant_collection}/{CHUNKER_VERSION}"
+        job_id = hashlib.sha256(f"{collection}\n{PAPER_ID}".encode()).hexdigest()
+        lock_path = self.options.db_path.parent / f".{self.options.db_path.name}.vector-locks" / f"{job_id}.lock"
+        lock_path.parent.mkdir()
+        with open_knowledge(self.options.db_path, writable=True) as db, db:
+            save_document(db, Document(PAPER_ID, "paper", PAPER["title"], PAPER["abstract"]))
+            db.execute(
+                "INSERT INTO paper_vector_jobs(collection, version_id, status) VALUES (?, ?, 'running')",
+                (collection, PAPER_ID),
+            )
+
+        with paper_store(self.store, AssertionError("Must not embed again")) as embedding:
+            with FileLock(lock_path):
+                pending = self.ingest()
+                self.assertEqual(pending["ingest_status"], "pending")
+                job, created = schedule_vectorization(self.options, PAPER_ID)
+                self.assertFalse(created)
+                self.assertFalse(job.future.done())
+                with open_knowledge(self.options.db_path, writable=True) as db, db:
+                    db.execute("UPDATE paper_vector_jobs SET status = 'indexed', vectors_saved = 1")
+            self.assertEqual(job.future.result(timeout=2)["status"], "indexed")
+        embedding.assert_not_called()
+
+    def test_agent_runs_another_tool_while_vectors_are_pending_then_receives_event(self):
+        allow_completion = Event()
+        indexing = VectorizationSession()
+        messages = [{"role": "user", "content": "Save this paper and check the time."}]
+        calls = tool_calls((READ_ARXIV, {"arxiv_id": VERSION, "save_to_kb": True}), (CURRENT_TIME, {}))
+
+        def embed(texts, **kwargs):
+            self.assertTrue(allow_completion.wait(2))
+            return [[1.0] for _ in texts]
+
+        def time_tool():
+            job, created = schedule_vectorization(self.options, PAPER_ID)
+            self.assertFalse(created)
+            self.assertFalse(job.future.done())
+            allow_completion.set()
+            self.assertEqual(job.future.result(timeout=2)["status"], "indexed")
+            return {"time": "12:00"}
+
+        with (
+            paper_store(self.store, embed),
+            patch("utils.rag.vectorization.SYNC_WAIT_SECONDS", 0.01),
+            patch("utils.agent.get_current_time", side_effect=time_tool),
+            patch("utils.agent.stream_completion", side_effect=[calls, reply()]) as model,
+        ):
+            try:
+                activities = list(stream_turn(
+                    messages, arxiv_enabled=False, rag=self.options, arxiv_fulltext_enabled=True,
+                    current_time_enabled=True, indexing=indexing,
+                ))
+            finally:
+                allow_completion.set()
+        following_request = model.call_args.args[0]
+        original_results = [json.loads(msg["content"]) for msg in following_request if msg["role"] == "tool"]
+        self.assertEqual(original_results[0]["ingest_status"], "pending")
+        self.assertEqual(original_results[1], {"time": "12:00"})
+        prompt = next(msg["content"] for msg in following_request if msg["role"] == "user")
+        self.assertIn("后台论文向量任务状态", prompt)
+        self.assertIn('"status": "indexed"', prompt)
+        self.assertIn(original_results[0]["vectorization"]["job_id"], prompt)
+        self.assertEqual(sum(isinstance(entry, Activity) and entry.kind == "background" for entry in activities), 1)
+        self.assertEqual(indexing.completed(), {})
+
+    def test_failed_status_is_delivered_next_turn_and_survives_model_failure(self):
+        future = Future()
+        job = VectorizationJob("same-job", PAPER_ID, future)
+        indexing = VectorizationSession()
+        indexing.track(job)
+        messages = [{"role": "user", "content": "First turn"}]
+        with patch("utils.agent.stream_completion", return_value=reply()) as model:
+            list(stream_turn(messages, arxiv_enabled=False, indexing=indexing))
+        self.assertNotIn("same-job", str(model.call_args.args[0]))
+
+        future.set_result({**job.pending(), "status": "failed", "error": "Provider unavailable"})
+        messages.append({"role": "user", "content": "Next turn"})
+        with patch("utils.agent.stream_completion", side_effect=ModelError("Connection lost")):
+            with self.assertRaises(ModelError):
+                list(stream_turn(messages, arxiv_enabled=False, indexing=indexing))
+        self.assertIn(job, indexing.completed())
+        self.assertEqual(messages[-1]["content"], "Next turn")
+
+        with patch("utils.agent.stream_completion", return_value=reply()) as model:
+            list(stream_turn(messages, arxiv_enabled=False, indexing=indexing))
+        self.assertIn('"status": "failed"', str(model.call_args.args[0]))
+        self.assertEqual(indexing.completed(), {})
+        with patch("utils.agent.stream_completion", return_value=reply()) as model:
+            list(stream_turn([{"role": "user", "content": "A separate conversation"}], arxiv_enabled=False))
+        self.assertNotIn("same-job", str(model.call_args.args[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -59,7 +59,7 @@ def _print_text(chunks: Iterator[str | Activity]) -> str:
                 parts.append(chunk)
             elif chunk.kind == "query":
                 diagnostics.print(_query_text(chunk.text))
-            elif chunk.kind == "retry":
+            elif chunk.kind in {"retry", "background"}:
                 diagnostics.print(Text(chunk.text, style="dim"))
             elif chunk.kind == "tool" and "（读取" in chunk.text:
                 diagnostics.print(Text(f"调用工具 · {chunk.text}", style="dim"))
@@ -98,7 +98,7 @@ class _ReplyDisplay:
         else:
             kind, text = chunk.kind, chunk.text
 
-        if kind in {"tool", "query", "retry"} or not self.blocks or self.blocks[-1][0] != kind:
+        if kind in {"tool", "query", "retry", "background"} or not self.blocks or self.blocks[-1][0] != kind:
             self.blocks.append((kind, StringIO()))
         self.blocks[-1][1].write(text)
 
@@ -115,7 +115,7 @@ class _ReplyDisplay:
                 items.append(Text(f"调用工具 · {text}", style="dim", no_wrap=True, overflow="ellipsis"))
             elif kind == "query":
                 items.append(_query_text(text))
-            elif kind == "retry":
+            elif kind in {"retry", "background"}:
                 items.append(Text(text, style="dim"))
             elif thought := text.strip("\r\n"):
                 label = "思考" if kind == "reasoning" else "思路"
@@ -156,7 +156,7 @@ def _print_reply(chunks: Iterator[str | Activity], console: Console) -> str:
         ) as live:
             for chunk in chunks:
                 display.add(chunk)
-                if isinstance(chunk, Activity) and chunk.kind in {"query", "retry"}:
+                if isinstance(chunk, Activity) and chunk.kind in {"query", "retry", "background"}:
                     live.refresh()
     finally:
         console.print(display.render())

@@ -4,9 +4,9 @@ import os
 import sqlite3
 import time
 from collections import Counter
+from concurrent.futures import TimeoutError
 from dataclasses import replace
 from datetime import date, datetime
-from itertools import islice
 from pathlib import Path
 from urllib.parse import quote
 
@@ -19,9 +19,10 @@ from ..tools.arxiv_fulltext import FulltextError, get_arxiv_fulltext, parse_arxi
 from ..tools.current_time import utc_now
 from ..tools.google import parse_date, search_google
 from ..tools.retrieval import (
-    EMBEDDING_BATCH_SIZE, EMBEDDING_DIMENSIONS, EmbeddingError, RerankError, embed_texts, fulltext_queries,
+    EMBEDDING_DIMENSIONS, EmbeddingError, RerankError, embed_texts, fulltext_queries,
     rerank_passages,
 )
+from . import vectorization
 from .chunking import CHUNKER_VERSION, split_passages
 from .knowledge import (
     Document, document_evidence, find_paper, general_excerpt, open_knowledge, paper_documents, resolve_paper_ids,
@@ -359,15 +360,15 @@ def _read_result(document: Document, chunks: list[Passage], query: str, *, state
 
 def _ingest_paper(
     options: RagConfig, store: QdrantFulltext, document: Document, chunks: list[Passage], cached: bool,
-) -> tuple[str, str, list[str]]:
-    notes = []
-    with open_knowledge(options.db_path, writable=True) as db:
-        with db:
-            save_document(db, document)
+    indexing: vectorization.VectorizationSession | None,
+) -> tuple[str, str, list[str], JsonObject | None]:
+    with open_knowledge(options.db_path, writable=True) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        save_document(db, document)
         stored = dict(find_paper(db, document.id))
     ingested_at = stored["ingested_at"]
     if not chunks:
-        return "metadata_only", ingested_at, notes
+        return "metadata_only", ingested_at, [], None
 
     try:
         if cached:
@@ -375,31 +376,30 @@ def _ingest_paper(
         else:
             store.save(stored, chunks)
     except QdrantError as error:
-        return "metadata_only", ingested_at, [str(error)]
+        return "metadata_only", ingested_at, [str(error)], None
 
+    wait_until = time.monotonic() + vectorization.SYNC_WAIT_SECONDS
     try:
-        pending = store.missing_vectors(document.id)
-        deadline = time.monotonic() + 20
-        while batch := list(islice(pending, EMBEDDING_BATCH_SIZE)):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                notes.append("本次向量化达到等待上限，之后可继续补齐。")
-                return "pending", ingested_at, notes
-            texts = [
-                "\n".join(filter(None, (stored["title"], point["payload"]["heading"], point["payload"]["text"])))
-                for point in batch
-            ]
-            vectors = embed_texts(texts, timeout=min(remaining, 8))
-            store.save_vectors(batch, vectors)
-    except (EmbeddingError, QdrantError) as error:
-        notes.append(f"{error} 原文已保存，可先按关键词查找。")
-        return "pending", ingested_at, notes
-    return "indexed", ingested_at, notes
+        job, created = vectorization.schedule_vectorization(options, document.id)
+    except (OSError, sqlite3.Error):
+        return "failed", ingested_at, ["未能登记向量任务。原文已保存，可按关键词查找。"], None
+    try:
+        wait_seconds = max(0, wait_until - time.monotonic()) if created else 0
+        result = job.future.result(timeout=wait_seconds)
+    except TimeoutError:
+        if indexing is not None:
+            indexing.track(job)
+        return "pending", ingested_at, ["原文已保存。向量任务在后台继续，可先按关键词查找。"], job.pending()
+
+    if indexing is not None:
+        indexing.forget(job)
+    notes = [f"{result['error']} 原文已保存，可按关键词查找。"] if result.get("error") else []
+    return result["status"], ingested_at, notes, result
 
 
 def read_arxiv_passages(
     arxiv_id: str, *, options: RagConfig, save_to_kb: bool,
-    query: str = "", refresh: bool = False,
+    query: str = "", refresh: bool = False, indexing: vectorization.VectorizationSession | None = None,
 ) -> JsonObject:
     if not (options.enabled and options.paper_fulltext):
         raise ValueError("论文正文检索未启用。")
@@ -482,12 +482,17 @@ def read_arxiv_passages(
 
     state = "read_only"
     ingested_at = None
+    vectorization_result = None
     if save_to_kb:
-        state, ingested_at, ingest_notes = _ingest_paper(options, store, document, chunks, cached)
+        state, ingested_at, ingest_notes, vectorization_result = _ingest_paper(
+            options, store, document, chunks, cached, indexing,
+        )
         notes.extend(ingest_notes)
     result = _read_result(document, chunks, query, state=state, notes=notes)
     if not chunks:
         emit_agent_event("paper_evidence_unavailable", identifier=document.series)
     if ingested_at:
         result["paper"]["ingested_at"] = ingested_at
+    if vectorization_result is not None:
+        result["vectorization"] = vectorization_result
     return result

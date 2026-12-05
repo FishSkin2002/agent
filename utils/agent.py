@@ -11,6 +11,7 @@ from .llm import (
     ContextLimitError, JsonObject, ModelError, context_window, merge_tool_call, prompt_token_usage, stream_completion,
 )
 from .observability import emit_agent_event, observing_agent
+from .rag.vectorization import VectorizationJob, VectorizationSession
 from .retry import MAX_ATTEMPTS, RetrySchedule
 from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, iter_arxiv_search
 from .tools.arxiv_fulltext import ARXIV_READ_TOOL, READ_ARXIV, read_arxiv_paper
@@ -34,7 +35,7 @@ SEARCH_RETRIES_EXHAUSTED = "network_retries_exhausted"
 
 @dataclass(frozen=True)
 class Activity:
-    kind: Literal["reasoning", "summary", "tool", "query", "retry"]
+    kind: Literal["reasoning", "summary", "tool", "query", "retry", "background"]
     text: str
 
 
@@ -90,6 +91,7 @@ def _run_retrieval(function: JsonObject, handler: Callable) -> Generator[Activit
 
 def _configure_turn(
     config: Config, knowledge: TurnKnowledge, local_files: tuple[str, ...] = (),
+    indexing: VectorizationSession | None = None,
 ) -> tuple[list[tuple[JsonObject, Callable]], str, set[str]]:
     rag, retrieval = config.rag, config.retrieval
     configured: list[tuple[JsonObject, Callable]] = []
@@ -118,7 +120,7 @@ def _configure_turn(
         tool, read_file = local_file_tool(local_files, rag)
         configured.append((tool, read_file))
     if arxiv_passages:
-        configured.append((ARXIV_PASSAGES_TOOL, partial(read_arxiv_passages, options=rag)))
+        configured.append((ARXIV_PASSAGES_TOOL, partial(read_arxiv_passages, options=rag, indexing=indexing)))
     elif config.arxiv_fulltext_enabled:
         configured.append((ARXIV_READ_TOOL, read_arxiv_paper))
     if config.current_time_enabled:
@@ -144,7 +146,7 @@ def _run_tool(function: JsonObject, handler: Callable) -> Generator[Activity, No
     else:
         yield Activity("tool", name)
     try:
-        if "options" in arguments or "retrieval" in arguments:
+        if not {"options", "retrieval", "indexing"}.isdisjoint(arguments):
             raise TypeError("工具配置由程序提供。")
         return handler(**arguments)
     except TypeError:
@@ -223,6 +225,7 @@ def stream_turn(
     retained_knowledge: dict[str, JsonObject] | None = None,
     history_compression: HistoryCompression | None = None,
     context_limit: int | None = None,
+    indexing: VectorizationSession | None = None,
 ) -> Iterator[str | Activity]:
     """流式输出本轮，压缩成功时更新历史，回答完成时提交本轮与研究笔记。"""
     turn: list[JsonObject] = []
@@ -232,7 +235,8 @@ def stream_turn(
         context_management=context_management,
     )
     knowledge = TurnKnowledge(retained_knowledge)
-    configured, instruction, recall_tools = _configure_turn(config, knowledge, local_files)
+    indexing = indexing if indexing is not None else VectorizationSession()
+    configured, instruction, recall_tools = _configure_turn(config, knowledge, local_files, indexing)
     manage_rag_knowledge = bool(recall_tools)
     scoped_tools = recall_tools | {RETAIN_KNOWLEDGE, RELEASE_KNOWLEDGE, FINISH_RESEARCH_TASK} if recall_tools else set()
     handlers = {tool["function"]["name"]: handler for tool, handler in configured}
@@ -252,8 +256,18 @@ def stream_turn(
     parts = []
     resume_at = 0
     overflow = None
+    notified: dict[VectorizationJob, JsonObject] = {}
 
     while True:
+        for job, result in indexing.completed().items():
+            if job in notified:
+                continue
+            notified[job] = result
+            context.background.append(result)
+            emit_agent_event("paper_vectorization_completed", result=result)
+            state = "已完成" if result["status"] == "indexed" else "失败"
+            yield Activity("background", f"{job.paper_id} 正文向量化{state}。")
+
         can_call_tools = any(remaining.values())
         reasoning_parts = []
         reasoning_field = "reasoning_content" if model.name == DEEPSEEK_MODEL else None
@@ -328,7 +342,12 @@ def stream_turn(
         if not calls and finish_reason != "tool_calls":
             turn.append(assistant)
             cleaned = _prune_turn(turn, scoped_calls, clear_reasoning=had_notes or bool(scoped_calls))
+            if context.background:
+                messages[-1] = context.user_with_background(messages[-1])
             messages.extend(cleaned)
+            indexing.acknowledge(notified)
+            if knowledge.finish_requested:
+                indexing.clear()
             if manage_rag_knowledge and retained_knowledge is not None:
                 retained_knowledge.clear()
                 if not knowledge.finish_requested:

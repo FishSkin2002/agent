@@ -15,6 +15,7 @@ from .config import Config
 from .context_compression import HistoryCompression
 from .llm import ContextLimitError, JsonObject, ModelError
 from .observability import observe_agent
+from .rag.vectorization import VectorizationSession
 from .retry import report_retry_wait
 
 
@@ -215,6 +216,7 @@ def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
     history: list[JsonObject] = []
     notes: dict[str, JsonObject] = {}
     compression = HistoryCompression(config.context_management.compression)
+    indexing = VectorizationSession()
     events: list[JsonObject] = []
 
     def record(event: str, details: JsonObject) -> None:
@@ -242,6 +244,7 @@ def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
                     current_time_enabled=config.current_time_enabled, rag=config.rag,
                     arxiv_fulltext_enabled=config.arxiv_fulltext_enabled, google_search_enabled=config.google_search_enabled,
                     context_management=config.context_management, retained_knowledge=notes, history_compression=compression,
+                    indexing=indexing,
                 ):
                     if isinstance(event, str):
                         visible.append(event)

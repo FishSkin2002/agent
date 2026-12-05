@@ -61,7 +61,9 @@ class QdrantFulltext:
     def _request(
         self, method: str, path: str = "", body: JsonObject | None = None, *, allow_missing: bool = False,
     ):
-        if method == "GET" or (method == "POST" and path in {"/points/scroll", "/points/count", "/points/query", "/facet"}):
+        read = method == "GET" or (method == "POST" and path in {"/points/scroll", "/points/count", "/points/query", "/facet"})
+        # Updating the same vector values on the same point IDs is idempotent.
+        if read or (method == "PUT" and path == "/points/vectors?wait=true"):
             return retry_request(
                 lambda: self._request_once(method, path, body, allow_missing=allow_missing), "qdrant",
             )

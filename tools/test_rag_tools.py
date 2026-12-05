@@ -317,6 +317,9 @@ class PaperToolTests(unittest.TestCase):
         factory = patch("utils.rag.service.QdrantFulltext")
         store = factory.start().return_value
         self.addCleanup(factory.stop)
+        worker_factory = patch("utils.rag.vectorization.QdrantFulltext", return_value=store)
+        worker_factory.start()
+        self.addCleanup(worker_factory.stop)
         point = fulltext_point(FULLTEXT[1][0].text)
         store.missing_vectors.side_effect = [iter([point]), iter([point]), iter([])]
         store.versions.return_value = {"arxiv:2402.08954v1": 1}
@@ -325,16 +328,16 @@ class PaperToolTests(unittest.TestCase):
         store.search.return_value = [point["payload"]]
         with patch("utils.tools.arxiv_fulltext.lookup_arxiv_paper", return_value=PAPER) as lookup, \
              patch("utils.rag.service.get_arxiv_fulltext", return_value=FULLTEXT) as fetch, \
-             patch("utils.rag.service.embed_texts", side_effect=EmbeddingError("provider unavailable")):
+             patch("utils.rag.vectorization.embed_texts", side_effect=EmbeddingError("provider unavailable")):
             saved = read_arxiv_passages("2402.08954", options=self.options, save_to_kb=True)
-        self.assertEqual(saved["ingest_status"], "pending")
+        self.assertEqual(saved["ingest_status"], "failed")
         self.assertEqual((lookup.call_count, fetch.call_count), (1, 1))
         with patch("utils.rag.service.embed_texts") as embed:
             result = search_knowledge("paper_fulltext", "recall", options=self.options, paper_ids=["arxiv:2402.08954"])
             embed.assert_not_called()
         self.assertIn("92 percent", result["results"][0]["text"])
         with patch("utils.tools.arxiv_fulltext.lookup_arxiv_paper") as lookup, patch(
-            "utils.rag.service.embed_texts", side_effect=lambda texts, **_: [[1.0] * EMBEDDING_DIMENSIONS for _ in texts],
+            "utils.rag.vectorization.embed_texts", side_effect=lambda texts, **_: [[1.0] * EMBEDDING_DIMENSIONS for _ in texts],
         ) as embed:
             resumed = read_arxiv_passages("2402.08954v1", options=self.options, save_to_kb=True)
             calls = embed.call_count
@@ -357,10 +360,10 @@ class PaperToolTests(unittest.TestCase):
         with patch("utils.rag.qdrant.urlopen", side_effect=replies) as api, patch(
             "utils.tools.arxiv_fulltext.lookup_arxiv_paper", return_value=PAPER,
         ), patch("utils.rag.service.get_arxiv_fulltext", return_value=FULLTEXT), patch(
-            "utils.rag.service.embed_texts", side_effect=EmbeddingError("provider unavailable"),
+            "utils.rag.vectorization.embed_texts", side_effect=EmbeddingError("provider unavailable"),
         ):
             result = read_arxiv_passages("2402.08954v1", options=self.options, save_to_kb=True)
-        self.assertEqual(result["ingest_status"], "pending")
+        self.assertEqual(result["ingest_status"], "failed")
         requests = [call.args[0] for call in api.call_args_list]
         indexes = [json.loads(request.data) for request in requests if "/index?" in request.full_url]
         lexical = next(index["field_schema"] for index in indexes if index["field_name"] == "lexical")
@@ -377,6 +380,9 @@ class PaperToolTests(unittest.TestCase):
         factory = patch("utils.rag.service.QdrantFulltext")
         store = factory.start().return_value
         self.addCleanup(factory.stop)
+        worker_factory = patch("utils.rag.vectorization.QdrantFulltext", return_value=store)
+        worker_factory.start()
+        self.addCleanup(worker_factory.stop)
         store.chunks.return_value = []
         store.missing_vectors.return_value = iter([])
         store.versions.return_value = {"arxiv:2402.08954v1": 1}

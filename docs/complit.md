@@ -78,7 +78,7 @@ Cumulative 的准确率可结合以上记录分析压缩和恢复。单凭最终
 | 指标 | 计算方式 |
 | --- | --- |
 | Logical Tool Calls、Search Calls、Paper Read Calls | 逻辑工具调用包含模型发出后被拒绝的调用。`Search Calls` 和 `Paper Read Calls` 分别统计真正进入检索和正文读取分支的调用。 |
-| HTTP Request Count、Search Retry Count | HTTP 计数覆盖应用层实际启动的检索、正文、模型、分词和元数据请求。另存检索 HTTP 请求和重试过程中发起的 HTTP 请求。搜索重试次数记录再执行原逻辑检索的次数，单项服务请求的重试和耗尽另计。客户端内部重定向及 Hugging Face 数据集下载不计入 Agent HTTP 计数。 |
+| HTTP Request Count、Search Retry Count | HTTP 计数覆盖应用层前台检索、正文、模型、分词和元数据请求。另存检索 HTTP 请求和重试过程中发起的 HTTP 请求。搜索重试次数记录再执行原逻辑检索的次数，单项服务请求的重试和耗尽另计。后台向量化在每个样本的工具响应和任务完成事件中记录状态，后台 HTTP 请求不计入样本的前台请求数。 |
 | Retry Trigger / Recovery / Exhaustion Rate | 触发率和耗尽率以 arXiv、Google 和知识库的逻辑检索调用为分母。恢复率以触发过重试的逻辑检索为分母。重试后正常返回含空结果，任何子请求耗尽后降级得到的结果按重试耗尽记录。 |
 | Non-retryable Error Count、Retry Waiting Time、Tool Disable Count | 统计重试机制判定不可重试的失败和本地工具校验或存储错误。可恢复的网络、限流、配额、服务忙和读锁故障均按三次尝试、等一分钟三次、等五分钟三次执行。等待使用实测秒数，调度的等待秒数另存。禁用以耗尽重试后实际禁用工具为准。 |
 | Cross-source Fallback Count、错误分类 | 检索失败后实际发出不同来源的下一次查询计一次切换。空结果、超时、连接错误、HTTP 错误、限流、明确报告的配额不足、参数错误和其他错误分别记录。状态码不足以辨别的配额原因保持未知。 |

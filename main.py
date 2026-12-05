@@ -37,12 +37,11 @@ def _chat(config: Config) -> int:
             print("已清空当前研究任务保留的证据。")
             continue
 
-        user_message = {"role": "user", "content": prompt}
-        request_messages = [*messages, user_message]
+        messages.append({"role": "user", "content": prompt})
         print_message_header("智能体")
         try:
             reply = stream_turn(
-                request_messages, arxiv_enabled=config.arxiv_enabled,
+                messages, arxiv_enabled=config.arxiv_enabled,
                 retrieval=config.retrieval, model=config.model,
                 current_time_enabled=config.current_time_enabled, rag=config.rag,
                 arxiv_fulltext_enabled=config.arxiv_fulltext_enabled,
@@ -53,10 +52,11 @@ def _chat(config: Config) -> int:
             )
             print_reply(reply)
         except ModelError as error:
+            if messages and messages[-1]["role"] == "user":
+                messages.pop()
             print(error, file=sys.stderr)
             continue
 
-        messages = request_messages
         if limit is None:
             limit = context_window(config.model)
 
@@ -84,6 +84,7 @@ def main() -> int:
             google_search_enabled=config.google_search_enabled,
             local_files=mentioned_local_files(prompt),
             context_management=config.context_management,
+            history_compression=HistoryCompression(config.context_management.compression),
         )
         print_reply(reply)
     except (ConfigError, ModelError) as error:

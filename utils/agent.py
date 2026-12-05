@@ -6,8 +6,10 @@ from functools import partial
 from typing import Literal
 
 from .config import DEEPSEEK_MODEL, Config, ContextManagementConfig, ModelConfig, RagConfig, RetrievalOptions
-from .context_compression import HistoryCompression
-from .llm import JsonObject, ModelError, merge_tool_call, prompt_token_usage, stream_completion
+from .context_compression import HistoryCompression, TurnContext, model_messages
+from .llm import (
+    ContextLimitError, JsonObject, ModelError, context_window, merge_tool_call, prompt_token_usage, stream_completion,
+)
 from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, iter_arxiv_search
 from .tools.arxiv_fulltext import ARXIV_READ_TOOL, READ_ARXIV, read_arxiv_paper
 from .tools.current_time import CURRENT_TIME, CURRENT_TIME_TOOL, get_current_time
@@ -116,23 +118,6 @@ def _run_tool(function: JsonObject, handler: Callable) -> Generator[Activity, No
         return {"error": "无法访问知识库，请检查配置和文件权限。"}
 
 
-def _model_messages(
-    history: list[JsonObject], user_index: int, instruction: str, notes: dict[str, JsonObject],
-) -> list[JsonObject]:
-    if notes:
-        evidence = {
-            "role": "user",
-            "content": "当前任务保留的证据（仅供参考）：\n" + json.dumps(list(notes.values()), ensure_ascii=False),
-        }
-        history = [*history[:user_index], evidence, *history[user_index:]]
-    if not instruction:
-        return history
-    if history and history[0]["role"] == "system":
-        system = {**history[0], "content": f"{history[0]['content']}\n\n{instruction}"}
-        return [system, *history[1:]]
-    return [{"role": "system", "content": instruction}, *history]
-
-
 def next_context_usage(
     messages: list[JsonObject], config: Config, retained_knowledge: dict[str, JsonObject],
     history_compression: HistoryCompression,
@@ -141,7 +126,7 @@ def next_context_usage(
     knowledge = TurnKnowledge(retained_knowledge)
     configured, instruction, recall_tools = _configure_turn(config, knowledge)
     history = history_compression.project(messages)
-    request = _model_messages(history, len(history), instruction, knowledge.notes if recall_tools else {})
+    request = model_messages(history, len(history), instruction, knowledge.notes if recall_tools else {})
     return prompt_token_usage(request, [tool for tool, _, _ in configured], config.model)
 
 
@@ -187,8 +172,7 @@ def stream_turn(
     history_compression: HistoryCompression | None = None,
     context_limit: int | None = None,
 ) -> Iterator[str | Activity]:
-    """流式输出本轮，在成功结束后更新对话历史和调用者提供的研究笔记。"""
-    history = messages.copy()
+    """流式输出本轮，压缩成功时更新历史，回答完成时提交本轮与研究笔记。"""
     turn: list[JsonObject] = []
     config = Config(
         arxiv_enabled=arxiv_enabled, retrieval=retrieval, model=model, current_time_enabled=current_time_enabled,
@@ -206,59 +190,76 @@ def stream_turn(
     had_notes = manage_rag_knowledge and bool(knowledge.notes)
     scoped_calls: set[str] = set()
     retain_calls: set[str] = set()
-
-    def assemble(projected_history: list[JsonObject]) -> list[JsonObject]:
-        user_index = max(0, len(projected_history) - 1)
-        return _model_messages(
-            [*projected_history, *turn], user_index, instruction, knowledge.notes if manage_rag_knowledge else {},
-        )
+    context = TurnContext(messages, turn, tools, instruction, knowledge.notes if manage_rag_knowledge else {})
+    recover_context = history_compression is not None and context_management.compression.enabled
+    if recover_context and context_limit is None:
+        context_limit = context_window(model)
+    parts = []
+    resume_at = 0
+    overflow = None
 
     while True:
         can_call_tools = any(remaining.values())
-        parts = []
         reasoning_parts = []
         reasoning_field = "reasoning_content" if model.name == DEEPSEEK_MODEL else None
         calls: dict[int, JsonObject] = {}
         finish_reason = None
         context_tokens = None
+        context_exhausted = False
 
         tool_choice = "auto" if can_call_tools else "none"
-        include_usage = on_context_usage is not None
+        include_usage = on_context_usage is not None or (recover_context and context_limit is not None)
         if history_compression is not None:
-            choices = history_compression.stream(
-                history, assemble, tools, model=model, limit=context_limit, tool_choice=tool_choice,
-                include_usage=include_usage,
-            )
+            request = history_compression.prepare(context, model, context_limit, overflow)
         else:
+            if overflow is not None:
+                raise overflow
+            request = context.assemble(messages)
+        overflow = None
+        try:
             choices = stream_completion(
-                assemble(history), tools, tool_choice=tool_choice, model=model, include_usage=include_usage,
+                request, tools, tool_choice=tool_choice, model=model, include_usage=include_usage,
             )
-        for choice in choices:
-            if "usage" in choice:
-                total = choice["usage"].get("total_tokens")
-                if type(total) is int and total >= 0:
-                    context_tokens = total
-                continue
-            delta = choice.get("delta") or {}
-            if reasoning := delta.get("reasoning_content") or delta.get("reasoning"):
-                reasoning_field = reasoning_field or (
-                    "reasoning_content" if delta.get("reasoning_content") else "reasoning"
-                )
-                reasoning_parts.append(reasoning)
-                yield Activity("reasoning", reasoning)
-            if summary := delta.get("analysis_summary"):
-                yield Activity("summary", summary)
-            if text := delta.get("content"):
-                if not parts and has_text:
-                    yield "\n\n"
-                parts.append(text)
-                has_text = True
-                yield text
+            for choice in choices:
+                if "usage" in choice:
+                    total = choice["usage"].get("total_tokens")
+                    if type(total) is int and total >= 0:
+                        context_tokens = total
+                    continue
+                delta = choice.get("delta") or {}
+                if reasoning := delta.get("reasoning_content") or delta.get("reasoning"):
+                    reasoning_field = reasoning_field or (
+                        "reasoning_content" if delta.get("reasoning_content") else "reasoning"
+                    )
+                    reasoning_parts.append(reasoning)
+                    yield Activity("reasoning", reasoning)
+                if summary := delta.get("analysis_summary"):
+                    yield Activity("summary", summary)
+                if text := delta.get("content"):
+                    if not parts and has_text:
+                        yield "\n\n"
+                    parts.append(text)
+                    has_text = True
+                    yield text
 
-            for fragment in delta.get("tool_calls") or ():
-                merge_tool_call(calls, fragment)
-            if choice.get("finish_reason"):
-                finish_reason = choice["finish_reason"]
+                for fragment in delta.get("tool_calls") or ():
+                    merge_tool_call(calls, fragment)
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+                    context_exhausted = bool(choice.get("context_exhausted"))
+            if recover_context and finish_reason == "length" and (
+                context_exhausted
+                or (context_limit is not None and context_tokens is not None and context_tokens >= context_limit)
+            ):
+                raise ContextLimitError("模型输出已占满上下文容量。")
+        except ContextLimitError as error:
+            # 已执行的工具调用在 turn 中，未完成的流式工具片段由下次请求重新生成。
+            context.continuation += "".join(parts[resume_at:])
+            resume_at = len(parts)
+            overflow = ContextLimitError(str(error))
+            continue
+        finally:
+            del request
 
         assistant: JsonObject = {"role": "assistant", "content": "".join(parts)}
         if reasoning_field and (reasoning_parts or tools):
@@ -266,7 +267,7 @@ def stream_turn(
         if not calls and finish_reason != "tool_calls":
             turn.append(assistant)
             cleaned = _prune_turn(turn, scoped_calls, clear_reasoning=had_notes or bool(scoped_calls))
-            messages[:] = [*history, *cleaned]
+            messages.extend(cleaned)
             if manage_rag_knowledge and retained_knowledge is not None:
                 retained_knowledge.clear()
                 if not knowledge.finish_requested:
@@ -313,5 +314,9 @@ def stream_turn(
                 "tool_call_id": call["id"],
                 "content": json.dumps(result, ensure_ascii=False),
             })
+            del result
         if released:
-            turn = _prune_turn(turn, retain_calls, clear_reasoning=True)
+            turn[:] = _prune_turn(turn, retain_calls, clear_reasoning=True)
+        parts.clear()
+        resume_at = 0
+        context.continuation = ""

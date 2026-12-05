@@ -57,7 +57,6 @@ class RagConfig:
 @dataclass(frozen=True)
 class ContextCompressionConfig:
     enabled: bool = True
-    trigger_ratio: float = 0.85
     target_ratio: float = 0.65
     protected_turns: int = 3
 
@@ -182,17 +181,16 @@ def _read_context_management(config: dict) -> ContextManagementConfig:
         raise ConfigError(f"{prefix} 必须是一个映射。")
     compression = defaults.compression
     enabled = section.get("enabled", compression.enabled)
-    trigger = section.get("trigger_ratio", compression.trigger_ratio)
     target = section.get("target_ratio", compression.target_ratio)
     protected = section.get("protected_turns", compression.protected_turns)
     if type(enabled) is not bool:
         raise ConfigError(f"{prefix}.enabled 必须是 true 或 false。")
-    if type(trigger) not in (float, int) or type(target) not in (float, int) or not 0 < target < trigger <= 1:
-        raise ConfigError(f"{prefix} 的阈值须满足 0 < target_ratio < trigger_ratio <= 1。")
+    if type(target) not in (float, int) or not 0 < target < 1:
+        raise ConfigError(f"{prefix}.target_ratio 必须大于 0 且小于 1。")
     if type(protected) is not int or protected < 0:
         raise ConfigError(f"{prefix}.protected_turns 必须是非负整数。")
     compression = ContextCompressionConfig(
-        enabled=enabled, trigger_ratio=trigger, target_ratio=target, protected_turns=protected,
+        enabled=enabled, target_ratio=target, protected_turns=protected,
     )
     return ContextManagementConfig(**switches, compression=compression)
 

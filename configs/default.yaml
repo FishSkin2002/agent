@@ -25,8 +25,7 @@ rag:
 context_management:
   rag_knowledge: true  # 仅在 RAG 可用时生效，支持临时召回和任务内笔记
   compression:
-    enabled: true         # 仅在上下文接近容量上限时启动摘要
-    trigger_ratio: 0.85    # 触发时的输入 Token 占比
+    enabled: true         # 上下文超出容量时启动摘要
     target_ratio: 0.65     # 压缩后的目标输入 Token 占比
     protected_turns: 3    # 默认完整保留的近期已完成轮数，可逐轮降至 0
 

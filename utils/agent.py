@@ -9,7 +9,7 @@ from typing import Literal
 from .config import DEEPSEEK_MODEL, Config, ContextManagementConfig, ModelConfig, RagConfig, RetrievalOptions
 from .context_compression import HistoryCompression
 from .llm import JsonObject, ModelError, merge_tool_call, prompt_token_usage, stream_completion
-from .tools.arxiv import SEARCH_ARXIV, arxiv_tool, iter_arxiv_search
+from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, iter_arxiv_search
 from .tools.arxiv_fulltext import ARXIV_READ_TOOL, READ_ARXIV, read_arxiv_paper
 from .tools.current_time import CURRENT_TIME, CURRENT_TIME_TOOL, get_current_time
 from .tools.google import SEARCH_GOOGLE, google_tool
@@ -38,7 +38,7 @@ class Activity:
 
 def _stream_search(function: JsonObject, options: RetrievalOptions) -> Generator[Activity, None, JsonObject]:
     if function["name"] != SEARCH_ARXIV:
-        return {"error": "未知的检索工具。"}
+        raise ArxivSearchError("未知的检索工具。")
     try:
         arguments = json.loads(function["arguments"])
         if not isinstance(arguments, dict):
@@ -54,6 +54,31 @@ def _stream_search(function: JsonObject, options: RetrievalOptions) -> Generator
         return {"error": "请按工具定义提供 query 和可选参数。"}
     except ValueError as error:
         return {"error": str(error)}
+
+
+def _run_search(function: JsonObject, handler: Callable) -> Generator[Activity, None, JsonObject]:
+    name = function["name"]
+    if name == SEARCH_ARXIV:
+        yield Activity("tool", f"{name}（arXiv 论文检索）")
+        run = handler
+    else:
+        run = partial(_run_tool, handler=handler)
+
+    message = ""
+    for delay in SEARCH_RETRY_DELAYS:
+        if delay:
+            yield Activity("retry", f"{name} 连续搜索失败，等待 {delay // 60} 分钟后再试。")
+            time.sleep(delay)
+        for _ in range(SEARCH_ATTEMPTS_PER_BATCH):
+            try:
+                return (yield from run(function))
+            except SearchError as error:
+                message = str(error)
+                if not error.retryable:
+                    return {"error": message}
+
+    attempts = SEARCH_ATTEMPTS_PER_BATCH * len(SEARCH_RETRY_DELAYS)
+    return {"error": f"{message} 本轮网络重试已耗尽（共尝试 {attempts} 次）。", "status": SEARCH_RETRIES_EXHAUSTED}
 
 
 def _configure_turn(
@@ -119,31 +144,6 @@ def _run_tool(function: JsonObject, handler: Callable) -> Generator[Activity, No
         return {"error": str(error)}
     except (sqlite3.Error, OSError):
         return {"error": "无法访问知识库，请检查配置和文件权限。"}
-
-
-def _run_search(function: JsonObject, handler: Callable) -> Generator[Activity, None, JsonObject]:
-    name = function["name"]
-    if name == SEARCH_ARXIV:
-        yield Activity("tool", f"{name}（arXiv 论文检索）")
-        run = handler
-    else:
-        run = partial(_run_tool, handler=handler)
-
-    message = ""
-    for delay in SEARCH_RETRY_DELAYS:
-        if delay:
-            yield Activity("retry", f"{name} 连续搜索失败，等待 {delay // 60} 分钟后再试。")
-            time.sleep(delay)
-        for _ in range(SEARCH_ATTEMPTS_PER_BATCH):
-            try:
-                return (yield from run(function))
-            except SearchError as error:
-                message = str(error)
-                if not error.retryable:
-                    return {"error": message}
-
-    attempts = SEARCH_ATTEMPTS_PER_BATCH * len(SEARCH_RETRY_DELAYS)
-    return {"error": f"{message} 本轮网络重试已耗尽（共尝试 {attempts} 次）。", "status": SEARCH_RETRIES_EXHAUSTED}
 
 
 def _model_messages(

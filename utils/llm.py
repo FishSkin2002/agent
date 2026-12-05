@@ -9,6 +9,7 @@ from .config import DEEPSEEK_MODEL, QWEN_INSTRUCT_MODELS, ConfigError, ModelConf
 from .observability import emit_agent_event, http_error_kind, observing_agent, tool_content_digest
 from .rag.chunking import estimated_tokens
 from .reasoning import SUMMARY_INSTRUCTION, SummaryStream
+from .retry import RetryError, RetrySchedule, read_error_payload, report_retry_wait, service_failure
 
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 DEEPSEEK_CONTEXT_WINDOW = 1_048_576
@@ -148,6 +149,38 @@ def stream_completion(
     thinking: bool = True,
 ) -> Iterator[JsonObject]:
     """流式输出选项，并在请求用量时额外输出包含 usage 的事件。"""
+    schedule = RetrySchedule("model_completion", scope="model")
+    while True:
+        schedule.start_attempt()
+        started = False
+        try:
+            for event in _stream_completion_once(
+                messages, tools, tool_choice=tool_choice, include_usage=include_usage, model=model, thinking=thinking,
+            ):
+                delta = event.get("delta") or {}
+                started = started or bool(event.get("usage") or event.get("finish_reason") or any(
+                    delta.get(key) for key in ("content", "reasoning_content", "reasoning", "analysis_summary", "tool_calls")
+                ))
+                yield event
+            return
+        except RetryError as error:
+            if started:
+                emit_agent_event(
+                    "service_error", service="model_completion", kind=error.kind, http_status=error.http_status,
+                )
+                raise ModelError(str(error)) from error
+            delay = schedule.after_failure(error)
+            if delay is None:
+                raise ModelError(str(error)) from error
+            if delay:
+                report_retry_wait(schedule.notice(delay))
+                schedule.wait(delay)
+
+
+def _stream_completion_once(
+    messages: list[JsonObject], tools: list[JsonObject], *, tool_choice: str, include_usage: bool,
+    model: ModelConfig, thinking: bool,
+) -> Iterator[JsonObject]:
     is_deepseek = model.name == DEEPSEEK_MODEL
     backend = "DeepSeek" if is_deepseek else f"本地模型 {model.name}"
     endpoint = DEEPSEEK_URL if is_deepseek else f"{model.local_url}/chat/completions"
@@ -212,7 +245,7 @@ def stream_completion(
                 if chunk.get("error"):
                     if _context_limit_error(chunk):
                         raise ContextLimitError(context_error)
-                    raise ModelError(f"{backend}在生成回答时返回了错误。")
+                    raise service_failure(f"{backend}在生成回答时返回了错误。", chunk)
                 choices = chunk.get("choices", [])
                 if choices:
                     choice = choices[0]
@@ -234,28 +267,19 @@ def stream_completion(
                     if include_usage:
                         yield {"usage": usage}
     except HTTPError as error:
-        emit_agent_event("service_error", service="model_completion", kind=http_error_kind(error), http_status=error.code)
-        try:
-            payload = json.loads(error.read(8192)) if error.code in {400, 413, 422} else None
-        except (OSError, HTTPException, ValueError):
-            payload = None
-        finally:
-            error.close()
+        payload = read_error_payload(error)
         if _context_limit_error(payload):
+            emit_agent_event("service_error", service="model_completion", kind="http_error", http_status=error.code)
             raise ContextLimitError(context_error) from error
-        if not is_deepseek and error.code == 404:
-            raise ModelError(
-                f"{backend}请求失败（HTTP 404）。请检查 local_model_url 和服务端模型名。"
-            ) from error
-        raise ModelError(f"{backend}请求失败（HTTP {error.code}）。") from error
+        hint = "请检查 local_model_url 和服务端模型名。" if not is_deepseek and error.code == 404 else ""
+        raise service_failure(f"{backend}请求失败（HTTP {error.code}）。{hint}", payload, status=error.code) from error
     except (OSError, HTTPException) as error:
-        emit_agent_event("service_error", service="model_completion", kind=http_error_kind(error))
         message = f"连接{backend}失败，或连接在生成过程中中断。"
         if not is_deepseek:
             message += "请检查本地模型服务和 local_model_url。"
-        raise ModelError(message) from error
+        raise RetryError(message, retryable=True, kind=http_error_kind(error)) from error
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         emit_agent_event("service_error", service="model_completion", kind="invalid_response")
         raise ModelError(f"{backend}返回了无法解析的流式数据。") from error
 
-    raise ModelError(f"{backend}的流式响应提前结束。")
+    raise RetryError(f"{backend}的流式响应提前结束。", retryable=True, kind="connection_error")

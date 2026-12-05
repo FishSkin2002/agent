@@ -19,9 +19,10 @@ from utils.complit import (
 from utils.complit_metrics import summarize_metrics
 from utils.config import PROJECT_ROOT, Config, ConfigError, load_config, read_env
 from utils.llm import JsonObject
+from utils.retry import retry_notices
 
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / ".complit"
 CREDENTIALS = ("DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY", "QDRANT_API_KEY", "SERPAPI_API_KEY", "HF_TOKEN")
 
@@ -196,7 +197,8 @@ def _run_locked(
                 previous = latest.get(sample.id)
                 if previous and not previous["execution_failed"]:
                     continue
-                row = evaluate_sample(sample, config)
+                with retry_notices(lambda message: print(message, file=sys.stderr, flush=True)):
+                    row = evaluate_sample(sample, config)
                 row["attempt"] = previous["attempt"] + 1 if previous else 1
                 row["recorded_at"] = _now()
                 for key in ("prediction", "predicted_arxiv_id", "raw_final_answer", "turns", "events", "context", "retrieval"):

@@ -9,6 +9,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from ..document import Passage
 from ..llm import JsonObject
 from ..observability import emit_agent_event, http_error_kind
+from ..retry import RetryError, read_error_payload, retry_request, service_failure
 from .arxiv import ArxivSearchError, Paper, lookup_arxiv_paper
 
 
@@ -35,7 +36,7 @@ ARXIV_READ_TOOL = {
 }
 
 
-class FulltextError(Exception):
+class FulltextError(RetryError):
     """The requested arXiv version could not be read."""
 
 
@@ -83,17 +84,23 @@ def _download(identifier: str, format_name: str) -> bytes:
         f"https://arxiv.org/{format_name}/{identifier}",
         headers={"User-Agent": "FishSkin2002-agent/1.0"},
     )
-    try:
-        emit_agent_event("retrieval_request", service="arxiv_fulltext")
-        with build_opener(_ArxivRedirect()).open(request, timeout=15) as response:
-            content = response.read(MAX_DOWNLOAD + 1)
-    except HTTPError as error:
-        error.close()
-        emit_agent_event("service_error", service="arxiv_fulltext", kind=http_error_kind(error), http_status=error.code)
-        raise FulltextError(f"arXiv {format_name.upper()} 请求失败（HTTP {error.code}）。") from None
-    except (OSError, HTTPException) as error:
-        emit_agent_event("service_error", service="arxiv_fulltext", kind=http_error_kind(error))
-        raise FulltextError(f"arXiv {format_name.upper()} 请求失败。") from error
+
+    def download() -> bytes:
+        try:
+            emit_agent_event("retrieval_request", service="arxiv_fulltext")
+            with build_opener(_ArxivRedirect()).open(request, timeout=15) as response:
+                return response.read(MAX_DOWNLOAD + 1)
+        except HTTPError as error:
+            raise service_failure(
+                f"arXiv {format_name.upper()} 请求失败（HTTP {error.code}）。", read_error_payload(error),
+                status=error.code, error_type=FulltextError,
+            ) from None
+        except (OSError, HTTPException) as error:
+            raise FulltextError(
+                f"arXiv {format_name.upper()} 请求失败。", retryable=True, kind=http_error_kind(error),
+            ) from error
+
+    content = retry_request(download, "arxiv_fulltext")
     if not content or len(content) > MAX_DOWNLOAD:
         raise FulltextError("arXiv 原文为空或超过下载大小上限。")
     return content
@@ -301,9 +308,7 @@ def read_arxiv_paper(arxiv_id: str) -> JsonObject:
         paper = resolve_arxiv_paper(identifier)
         url, passages = get_arxiv_fulltext(paper["arxiv_id"])
     except (ArxivSearchError, FulltextError, ValueError) as error:
-        if isinstance(error, ArxivSearchError):
-            emit_agent_event("service_error", service="arxiv_metadata", kind=error.kind, http_status=error.http_status)
-        elif isinstance(error, FulltextError):
+        if isinstance(error, FulltextError):
             emit_agent_event("paper_evidence_unavailable", identifier=identifier)
         return {"status": "unavailable", "mode": "fulltext", "error": str(error)}
     return {

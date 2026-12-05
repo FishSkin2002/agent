@@ -10,6 +10,7 @@ from ..config import ConfigError, RagConfig, read_env
 from ..document import Passage
 from ..llm import JsonObject
 from ..observability import emit_agent_event, http_error_kind
+from ..retry import RetryError, read_error_payload, retry_request, service_failure
 from ..tools.retrieval import EMBEDDING_DIMENSIONS, EMBEDDING_MODEL
 from .chunking import CHUNKER_VERSION
 
@@ -28,7 +29,7 @@ _INDEXES = {
 }
 
 
-class QdrantError(Exception):
+class QdrantError(RetryError):
     """Qdrant 服务或正文集合不可用。"""
 
 
@@ -60,6 +61,19 @@ class QdrantFulltext:
     def _request(
         self, method: str, path: str = "", body: JsonObject | None = None, *, allow_missing: bool = False,
     ):
+        if method == "GET" or (method == "POST" and path in {"/points/scroll", "/points/count", "/points/query", "/facet"}):
+            return retry_request(
+                lambda: self._request_once(method, path, body, allow_missing=allow_missing), "qdrant",
+            )
+        try:
+            return self._request_once(method, path, body, allow_missing=allow_missing)
+        except QdrantError as error:
+            emit_agent_event("service_error", service="qdrant", kind=error.kind, http_status=error.http_status)
+            raise
+
+    def _request_once(
+        self, method: str, path: str, body: JsonObject | None, *, allow_missing: bool,
+    ):
         try:
             key = read_env("QDRANT_API_KEY")
         except ConfigError as error:
@@ -77,18 +91,22 @@ class QdrantFulltext:
             with urlopen(request, timeout=8) as response:
                 data = json.load(response)
         except HTTPError as error:
-            error.close()
             if allow_missing and error.code == 404:
+                error.close()
                 return None
-            emit_agent_event("service_error", service="qdrant", kind=http_error_kind(error), http_status=error.code)
             hint = "请确认使用 Qdrant 1.20 或更新版本，并核对正文集合配置。" if error.code == 400 else ""
-            raise QdrantError(f"Qdrant 请求失败（HTTP {error.code}）。{hint}") from None
+            raise service_failure(
+                f"Qdrant 请求失败（HTTP {error.code}）。{hint}", read_error_payload(error),
+                status=error.code, error_type=QdrantError,
+            ) from None
         except (OSError, HTTPException, ValueError) as error:
-            emit_agent_event("service_error", service="qdrant",
-                             kind="invalid_response" if isinstance(error, ValueError) else http_error_kind(error))
-            raise QdrantError("无法访问 Qdrant，请检查服务地址和运行状态。") from error
+            invalid = isinstance(error, ValueError)
+            raise QdrantError(
+                "无法访问 Qdrant，请检查服务地址和运行状态。", retryable=not invalid,
+                kind="invalid_response" if invalid else http_error_kind(error),
+            ) from error
         if not isinstance(data, dict) or data.get("status") != "ok" or "result" not in data:
-            raise QdrantError("Qdrant 返回了无效响应。")
+            raise service_failure("Qdrant 返回了无效响应。", data, error_type=QdrantError)
         return data["result"]
 
     def exists(self) -> bool:

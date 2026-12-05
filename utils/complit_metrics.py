@@ -200,7 +200,6 @@ class ExecutionTrace:
         failed_source = None
         fallback_count = 0
         retries = []
-        network_retries = 0
         for index, tool in enumerate(searches, start=1):
             source = tool.source
             if failed_source and failed_source != source and tool.matching("search_query"):
@@ -263,17 +262,29 @@ class ExecutionTrace:
                                                   and target not in returned_list),
                 })
 
-            retried = any(event["retryable"] for event in tool.matching("search_error")) or bool(
-                tool.matching("search_retry")
+            retried = (
+                any(event["retryable"] for event in tool.matching("search_error"))
+                or bool(tool.matching("search_retry") or tool.matching("request_retry"))
             )
-            exhausted = tool.result.get("status") == SEARCH_RETRIES_EXHAUSTED
-            retries.append((retried, not tool.failed, exhausted))
+            exhausted = (
+                tool.result.get("status") == SEARCH_RETRIES_EXHAUSTED
+                or bool(tool.matching("request_retries_exhausted"))
+            )
+            retries.append((retried, not tool.failed and not exhausted, exhausted))
+
+        network_retries = 0
+        for tool in executed:
             after_retry = False
+            retry_service = None
             for event in tool.events:
                 if event["event"] == "search_retry":
                     after_retry = True
-                if after_retry and event["event"] == "retrieval_request":
-                    network_retries += 1
+                elif event["event"] == "request_retry":
+                    retry_service = event["service"]
+                elif event["event"] == "retrieval_request":
+                    network_retries += after_retry or retry_service == event["service"]
+                    if retry_service == event["service"]:
+                        retry_service = None
 
         target_read_after_recall = False
         target_read_failed_for_network = False
@@ -296,7 +307,7 @@ class ExecutionTrace:
                         target_read_after_recall = True
             elif target and normalize_arxiv(tool.arguments.get("arxiv_id")) == target:
                 target_read_failed_for_network |= any(event["kind"] in {
-                    "connection_error", "timeout", "http_error", "rate_limit", "quota",
+                    "connection_error", "timeout", "http_error", "rate_limit", "quota", "service_busy",
                 } for event in tool.matching("service_error"))
 
         search_errors = [item for item in self.events if item["event"] in {"search_error", "tool_error", "service_error"}]
@@ -324,13 +335,16 @@ class ExecutionTrace:
             "network_requests": sum(requests.values()), "requests_by_service": dict(requests),
             "http_requests": sum(http_requests.values()), "http_requests_by_service": dict(http_requests),
             "network_retries": network_retries,
-            "search_retries": sum(item["event"] == "search_retry" for item in self.events),
+            "search_retries": sum(len(tool.matching("search_retry")) for tool in searches),
+            "tool_retries": sum(item["event"] == "search_retry" for item in self.events),
+            "request_retries": sum(item["event"] == "request_retry" for item in self.events),
+            "request_retries_exhausted": sum(item["event"] == "request_retries_exhausted" for item in self.events),
             "retry_triggered_calls": sum(triggered for triggered, _, _ in retries),
             "retry_recovered_calls": sum(triggered and success for triggered, success, _ in retries),
             "retries_exhausted": sum(exhausted for _, _, exhausted in retries),
-            "retryable_search_calls": sum(tool.name in {SEARCH_ARXIV, SEARCH_GOOGLE} for tool in searches),
+            "retryable_search_calls": len(searches),
             "non_retryable_errors": sum(
-                (event["event"] == "search_error" and not event["retryable"]) or event["event"] == "tool_error"
+                event.get("retryable") is False or event["event"] == "tool_error"
                 for event in search_errors
             ),
             "errors_by_kind": dict(Counter(event["kind"] for event in search_errors)),
@@ -663,6 +677,7 @@ def _summarize_group(rows: list[JsonObject], planned: int, seed: int) -> JsonObj
         "network": {
             **{key: retrieval_total(key) for key in (
                 "logical_tool_calls", "http_requests", "network_requests", "network_retries", "search_retries",
+                "tool_retries", "request_retries", "request_retries_exhausted",
                 "non_retryable_errors", "empty_searches", "tool_disables", "cross_source_fallbacks",
             )},
             "retry_trigger_rate": _rate(retrieval_total("retry_triggered_calls"), retrieval_total("retryable_search_calls")),
@@ -686,7 +701,7 @@ def _summarize_group(rows: list[JsonObject], planned: int, seed: int) -> JsonObj
             "compression_seconds": _distribution(item["compression_seconds"] for item in context
                                                   if item["compression_triggered"]),
             "retry_wait_seconds": _distribution(item["retry_wait_seconds"] for item in retrieval
-                                                  if item["retry_triggered_calls"]),
+                                                 if item["tool_retries"] or item["request_retries"]),
         },
     }
 

@@ -11,6 +11,7 @@ from xml.etree import ElementTree
 from ..config import RetrievalOptions
 from ..llm import JsonObject
 from .retrieval import EmbeddingError, build_search_plan, preparation_properties, rank_passages
+from .search import RETRYABLE_HTTP_STATUSES, SEARCH_RETRY_INSTRUCTION, SearchError
 
 
 API_URL = "https://export.arxiv.org/api/query"
@@ -28,6 +29,8 @@ ARXIV_TOOL = {
         "description": (
             "在用户要求查找 arXiv 论文或了解相关研究时使用。"
             "返回论文标题、作者、首次提交日期、摘要和链接。"
+            "使用免费的 arXiv API，可能因网络问题或调用限制失败。"
+            f"{SEARCH_RETRY_INSTRUCTION}"
             "先根据候选的标题和摘要判断能否回答用户的问题。"
             "结果不足且仍可调用工具时，调整检索式再查，保留用户明确指定的筛选条件。"
             "根据返回的摘要整理结果，引用实际返回的论文链接，并明确说明无结果或检索失败。"
@@ -101,7 +104,7 @@ _request_lock = Lock()
 _next_request_at = 0.0
 
 
-class ArxivSearchError(Exception):
+class ArxivSearchError(SearchError):
     """arXiv 请求失败或返回了无效数据。"""
 
 
@@ -119,9 +122,12 @@ def _fetch_atom(request: Request) -> bytes:
                 return response.read()
         except HTTPError as error:
             error.close()
-            raise ArxivSearchError(f"arXiv 请求失败（HTTP {error.code}）。") from error
+            message = f"arXiv 请求失败（HTTP {error.code}）。"
+            if error.code == 429:
+                message += "已达到服务调用限制。"
+            raise ArxivSearchError(message, retryable=error.code in RETRYABLE_HTTP_STATUSES) from error
         except (OSError, HTTPException) as error:
-            raise ArxivSearchError("连接 arXiv 失败或检索超时。") from error
+            raise ArxivSearchError("连接 arXiv 失败或检索超时。", retryable=True) from error
 
 
 def _text(element: ElementTree.Element, path: str) -> str:

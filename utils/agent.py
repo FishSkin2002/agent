@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import time
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from functools import partial
@@ -8,14 +9,15 @@ from typing import Literal
 from .config import DEEPSEEK_MODEL, Config, ContextManagementConfig, ModelConfig, RagConfig, RetrievalOptions
 from .context_compression import HistoryCompression
 from .llm import JsonObject, ModelError, merge_tool_call, prompt_token_usage, stream_completion
-from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, iter_arxiv_search
+from .tools.arxiv import SEARCH_ARXIV, arxiv_tool, iter_arxiv_search
 from .tools.arxiv_fulltext import ARXIV_READ_TOOL, READ_ARXIV, read_arxiv_paper
 from .tools.current_time import CURRENT_TIME, CURRENT_TIME_TOOL, get_current_time
-from .tools.google import GoogleSearchError, google_tool
+from .tools.google import SEARCH_GOOGLE, google_tool
 from .tools.local_file import READ_LOCAL_FILE, local_file_tool
 from .tools.rag import (
     ARXIV_PASSAGES_TOOL, SEARCH_KNOWLEDGE, knowledge_instruction, knowledge_tool, read_arxiv_passages, search_knowledge,
 )
+from .tools.search import SearchError
 from .tools.task_knowledge import (
     FINISH_RESEARCH_TASK, FINISH_RESEARCH_TASK_TOOL, RELEASE_KNOWLEDGE, RELEASE_KNOWLEDGE_TOOL, RETAIN_KNOWLEDGE,
     RETAIN_KNOWLEDGE_TOOL, TASK_KNOWLEDGE_INSTRUCTION, TurnKnowledge,
@@ -23,11 +25,14 @@ from .tools.task_knowledge import (
 
 
 MAX_SEARCHES_PER_TURN = 3
+SEARCH_ATTEMPTS_PER_BATCH = 3
+SEARCH_RETRY_DELAYS = (0, 60, 300)
+SEARCH_RETRIES_EXHAUSTED = "network_retries_exhausted"
 
 
 @dataclass(frozen=True)
 class Activity:
-    kind: Literal["reasoning", "summary", "tool", "query"]
+    kind: Literal["reasoning", "summary", "tool", "query", "retry"]
     text: str
 
 
@@ -47,7 +52,7 @@ def _stream_search(function: JsonObject, options: RetrievalOptions) -> Generator
         return {"error": "检索参数不是有效的 JSON。"}
     except TypeError:
         return {"error": "请按工具定义提供 query 和可选参数。"}
-    except (ArxivSearchError, ValueError) as error:
+    except ValueError as error:
         return {"error": str(error)}
 
 
@@ -110,10 +115,35 @@ def _run_tool(function: JsonObject, handler: Callable) -> Generator[Activity, No
         return handler(**arguments)
     except TypeError:
         return {"error": "请按工具定义提供参数。"}
-    except (ValueError, GoogleSearchError) as error:
+    except ValueError as error:
         return {"error": str(error)}
     except (sqlite3.Error, OSError):
         return {"error": "无法访问知识库，请检查配置和文件权限。"}
+
+
+def _run_search(function: JsonObject, handler: Callable) -> Generator[Activity, None, JsonObject]:
+    name = function["name"]
+    if name == SEARCH_ARXIV:
+        yield Activity("tool", f"{name}（arXiv 论文检索）")
+        run = handler
+    else:
+        run = partial(_run_tool, handler=handler)
+
+    message = ""
+    for delay in SEARCH_RETRY_DELAYS:
+        if delay:
+            yield Activity("retry", f"{name} 连续搜索失败，等待 {delay // 60} 分钟后再试。")
+            time.sleep(delay)
+        for _ in range(SEARCH_ATTEMPTS_PER_BATCH):
+            try:
+                return (yield from run(function))
+            except SearchError as error:
+                message = str(error)
+                if not error.retryable:
+                    return {"error": message}
+
+    attempts = SEARCH_ATTEMPTS_PER_BATCH * len(SEARCH_RETRY_DELAYS)
+    return {"error": f"{message} 本轮网络重试已耗尽（共尝试 {attempts} 次）。", "status": SEARCH_RETRIES_EXHAUSTED}
 
 
 def _model_messages(
@@ -295,9 +325,10 @@ def stream_turn(
                 result = {"error": "该工具未启用或不存在。"}
             elif remaining[name]:
                 remaining[name] -= 1
-                if name == SEARCH_ARXIV:
-                    yield Activity("tool", f"{SEARCH_ARXIV}（arXiv 论文检索）")
-                    result = yield from handlers[name](function)
+                if name in {SEARCH_ARXIV, SEARCH_GOOGLE}:
+                    result = yield from _run_search(function, handlers[name])
+                    if result.get("status") == SEARCH_RETRIES_EXHAUSTED:
+                        remaining[name] = 0
                 else:
                     result = yield from _run_tool(function, handlers[name])
             elif name != SEARCH_ARXIV:

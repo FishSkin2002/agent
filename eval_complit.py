@@ -24,6 +24,7 @@ from utils.retry import retry_notices
 
 
 PROTOCOL_VERSION = 7
+INTERRUPTED_EXIT_CODE = 130
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / ".complit"
 CREDENTIALS = ("DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY", "QDRANT_API_KEY", "SERPAPI_API_KEY", "HF_TOKEN")
 
@@ -249,8 +250,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         directory = run(args, load_config(args.config))
     except KeyboardInterrupt:
-        print("\n评测已中断，已写入的样本可用 --resume 继续。", file=sys.stderr)
-        return 130
+        print("\n评测已中断，已写入的样本可用 --resume 继续。", file=sys.stderr, flush=True)
+        return INTERRUPTED_EXIT_CODE
     except (ConfigError, DatasetVersionError, RunError) as error:
         print(error, file=sys.stderr)
         return 1
@@ -265,4 +266,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    exit_code = main()
+    if exit_code == INTERRUPTED_EXIT_CODE:
+        # The result files and experiment lock have been closed. Background retries can still be sleeping.
+        os._exit(exit_code)
+    raise SystemExit(exit_code)

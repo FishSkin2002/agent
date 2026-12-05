@@ -189,8 +189,8 @@ def _read_context_management(config: dict) -> ContextManagementConfig:
         raise ConfigError(f"{prefix}.enabled 必须是 true 或 false。")
     if type(trigger) not in (float, int) or type(target) not in (float, int) or not 0 < target < trigger <= 1:
         raise ConfigError(f"{prefix} 的阈值须满足 0 < target_ratio < trigger_ratio <= 1。")
-    if type(protected) is not int or protected < 3:
-        raise ConfigError(f"{prefix}.protected_turns 必须是至少为 3 的整数。")
+    if type(protected) is not int or protected < 0:
+        raise ConfigError(f"{prefix}.protected_turns 必须是非负整数。")
     compression = ContextCompressionConfig(
         enabled=enabled, trigger_ratio=trigger, target_ratio=target, protected_turns=protected,
     )

@@ -70,10 +70,10 @@ def _with_summary_instruction(messages: list[JsonObject]) -> list[JsonObject]:
 
 
 def prompt_token_usage(
-    messages: list[JsonObject], tools: list[JsonObject], model: ModelConfig,
+    messages: list[JsonObject], tools: list[JsonObject], model: ModelConfig, *, thinking: bool = True,
 ) -> tuple[int, int | None]:
     """返回请求的输入 Token 数和分词接口报告的容量。"""
-    if model.name in QWEN_INSTRUCT_MODELS:
+    if thinking and model.name in QWEN_INSTRUCT_MODELS:
         messages = _with_summary_instruction(messages)
     payload = {"messages": messages}
     if tools:
@@ -147,6 +147,7 @@ def stream_completion(
         messages = _with_summary_instruction(messages)
 
     payload: JsonObject = {"model": model.name, "messages": messages, "stream": True}
+    output_limited_by_context = False
     if include_usage:
         payload["stream_options"] = {"include_usage": True}
     if is_deepseek:
@@ -160,6 +161,7 @@ def stream_completion(
             default_output = DEEPSEEK_THINKING_OUTPUT if thinking else DEEPSEEK_DEFAULT_OUTPUT
             if available < default_output:
                 payload["max_tokens"] = available
+                output_limited_by_context = True
     if tools:
         payload.update(tools=tools, tool_choice=tool_choice)
 
@@ -201,6 +203,8 @@ def stream_completion(
                         choice = {**choice, "delta": {
                             **delta, "content": answer, "analysis_summary": thought,
                         }}
+                    if output_limited_by_context and choice.get("finish_reason") == "length":
+                        choice = {**choice, "context_exhausted": True}
                     yield choice
                 if include_usage and isinstance(usage := chunk.get("usage"), dict):
                     yield {"usage": usage}

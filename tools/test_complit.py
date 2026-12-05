@@ -77,7 +77,7 @@ class DataTests(unittest.TestCase):
             self.assertEqual(samples, load_samples("all", "cs", 2, 42, SHA))
             self.assertNotEqual(samples, load_samples("all", "cs", 2, 43, SHA))
         self.assertEqual(loader.call_args_list[:4], [
-            call(DATASET, setting, revision=SHA, token=False) for setting in SETTINGS
+            call(DATASET, setting, revision=SHA) for setting in SETTINGS
         ])
         self.assertEqual([row.setting for row in samples], [setting for setting in SETTINGS for _ in range(2)])
         self.assertTrue(all(row.domain == "cs" and row.arxiv_id == GOLD for row in samples))
@@ -98,7 +98,7 @@ class DataTests(unittest.TestCase):
         with patch.dict(sys.modules, huggingface_hub=SimpleNamespace(HfApi=lambda: api)):
             self.assertEqual(resolve_revision("main"), SHA)
             self.assertEqual(resolve_revision(SHA), SHA)
-        api.dataset_info.assert_called_once_with(DATASET, revision="main", token=False, timeout=30)
+        api.dataset_info.assert_called_once_with(DATASET, revision="main", timeout=30)
 
 
 class ScoringTests(unittest.TestCase):

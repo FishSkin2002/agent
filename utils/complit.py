@@ -113,7 +113,7 @@ def resolve_revision(revision: str) -> str:
         return revision
     from huggingface_hub import HfApi
 
-    sha = HfApi().dataset_info(DATASET, revision=revision, token=False, timeout=30).sha
+    sha = HfApi().dataset_info(DATASET, revision=revision, timeout=30).sha
     if not sha or not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise DatasetVersionError("Hugging Face 未返回 CompLit 的提交 SHA。")
     return sha
@@ -126,7 +126,7 @@ def load_samples(
 
     selected = []
     for subset in SETTINGS if setting == "all" else (setting,):
-        builder = load_dataset_builder(DATASET, subset, revision=revision, token=False)
+        builder = load_dataset_builder(DATASET, subset, revision=revision)
         # Datasets can fall back to the most recent local cache when the Hub is unavailable.
         if builder.hash != revision:
             raise DatasetVersionError(f"{subset} 的缓存版本与评测清单不符。请联网加载指定的数据提交。")

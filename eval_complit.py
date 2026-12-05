@@ -19,10 +19,11 @@ from utils.complit import (
 from utils.complit_metrics import summarize_metrics
 from utils.config import PROJECT_ROOT, Config, ConfigError, load_config, read_env
 from utils.llm import JsonObject
+from utils.rag.vectorization import resume_vectorization
 from utils.retry import retry_notices
 
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 5
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / ".complit"
 CREDENTIALS = ("DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY", "QDRANT_API_KEY", "SERPAPI_API_KEY", "HF_TOKEN")
 
@@ -188,6 +189,7 @@ def _run_locked(
         manifest["sample_ids"] = ids
         _write_json(manifest_path, manifest)
 
+    resume_vectorization(config.rag)
     print(f"CompLit {revision[:12]}，共 {len(samples)} 个样本。结果目录 {directory}", flush=True)
     with results_path.open("a+b") as file:
         latest = _read_progress(file, set(ids))

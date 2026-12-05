@@ -1,6 +1,6 @@
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain
 from tempfile import TemporaryFile
 from typing import TextIO
@@ -84,8 +84,17 @@ class TurnContext:
     instruction: str
     notes: dict[str, JsonObject]
     continuation: str = ""
+    background: list[JsonObject] = field(default_factory=list)
+
+    def user_with_background(self, user: JsonObject) -> JsonObject:
+        if not self.background:
+            return user
+        events = json.dumps(self.background, ensure_ascii=False)
+        return {**user, "content": f"{user['content']}\n\n后台论文向量任务状态（应用生成）\n{events}"}
 
     def assemble(self, history: list[JsonObject]) -> list[JsonObject]:
+        if self.background:
+            history = [*history[:-1], self.user_with_background(history[-1])]
         request = model_messages([*history, *self.turn], len(history) - 1, self.instruction, self.notes)
         if self.continuation:
             request.extend([
@@ -105,7 +114,7 @@ class _ContextSnapshot:
         self.offsets = []
         json.dump({
             "summary": summary, "notes": context.notes, "continuation": context.continuation,
-            "tools": context.tools, "instruction": context.instruction,
+            "tools": context.tools, "instruction": context.instruction, "background": context.background,
         }, file, ensure_ascii=False)
         file.write("\n")
         for message in chain(context.history, context.turn):
@@ -125,7 +134,7 @@ class _ContextSnapshot:
         metadata = json.loads(self.file.readline())
         return TurnContext(
             [], self.read(self.history_end, len(self.offsets)), metadata["tools"], metadata["instruction"],
-            metadata["notes"], metadata["continuation"],
+            metadata["notes"], metadata["continuation"], metadata["background"],
         )
 
 

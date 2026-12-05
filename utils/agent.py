@@ -1,6 +1,7 @@
 import json
 import sqlite3
 from collections.abc import Callable, Generator, Iterator
+from concurrent.futures import wait
 from dataclasses import dataclass
 from functools import partial
 from typing import Literal
@@ -11,6 +12,7 @@ from .llm import (
     ContextLimitError, JsonObject, ModelError, context_window, merge_tool_call, prompt_token_usage, stream_completion,
 )
 from .observability import emit_agent_event, observing_agent
+from .rag.vectorization import VectorizationJob, VectorizationSession
 from .retry import MAX_ATTEMPTS, RetrySchedule
 from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, iter_arxiv_search
 from .tools.arxiv_fulltext import ARXIV_READ_TOOL, READ_ARXIV, read_arxiv_paper
@@ -34,7 +36,7 @@ SEARCH_RETRIES_EXHAUSTED = "network_retries_exhausted"
 
 @dataclass(frozen=True)
 class Activity:
-    kind: Literal["reasoning", "summary", "tool", "query", "retry"]
+    kind: Literal["reasoning", "summary", "tool", "query", "retry", "background"]
     text: str
 
 
@@ -90,6 +92,7 @@ def _run_retrieval(function: JsonObject, handler: Callable) -> Generator[Activit
 
 def _configure_turn(
     config: Config, knowledge: TurnKnowledge, local_files: tuple[str, ...] = (),
+    indexing: VectorizationSession | None = None,
 ) -> tuple[list[tuple[JsonObject, Callable]], str, set[str]]:
     rag, retrieval = config.rag, config.retrieval
     configured: list[tuple[JsonObject, Callable]] = []
@@ -118,7 +121,7 @@ def _configure_turn(
         tool, read_file = local_file_tool(local_files, rag)
         configured.append((tool, read_file))
     if arxiv_passages:
-        configured.append((ARXIV_PASSAGES_TOOL, partial(read_arxiv_passages, options=rag)))
+        configured.append((ARXIV_PASSAGES_TOOL, partial(read_arxiv_passages, options=rag, indexing=indexing)))
     elif config.arxiv_fulltext_enabled:
         configured.append((ARXIV_READ_TOOL, read_arxiv_paper))
     if config.current_time_enabled:
@@ -144,7 +147,7 @@ def _run_tool(function: JsonObject, handler: Callable) -> Generator[Activity, No
     else:
         yield Activity("tool", name)
     try:
-        if "options" in arguments or "retrieval" in arguments:
+        if not {"options", "retrieval", "indexing"}.isdisjoint(arguments):
             raise TypeError("工具配置由程序提供。")
         return handler(**arguments)
     except TypeError:
@@ -223,6 +226,7 @@ def stream_turn(
     retained_knowledge: dict[str, JsonObject] | None = None,
     history_compression: HistoryCompression | None = None,
     context_limit: int | None = None,
+    indexing: VectorizationSession | None = None,
 ) -> Iterator[str | Activity]:
     """流式输出本轮，压缩成功时更新历史，回答完成时提交本轮与研究笔记。"""
     turn: list[JsonObject] = []
@@ -232,7 +236,8 @@ def stream_turn(
         context_management=context_management,
     )
     knowledge = TurnKnowledge(retained_knowledge)
-    configured, instruction, recall_tools = _configure_turn(config, knowledge, local_files)
+    indexing = indexing if indexing is not None else VectorizationSession()
+    configured, instruction, recall_tools = _configure_turn(config, knowledge, local_files, indexing)
     manage_rag_knowledge = bool(recall_tools)
     scoped_tools = recall_tools | {RETAIN_KNOWLEDGE, RELEASE_KNOWLEDGE, FINISH_RESEARCH_TASK} if recall_tools else set()
     handlers = {tool["function"]["name"]: handler for tool, handler in configured}
@@ -252,8 +257,19 @@ def stream_turn(
     parts = []
     resume_at = 0
     overflow = None
+    notified: set[VectorizationJob] = set()
 
     while True:
+        for job, result in indexing.completed().items():
+            if job in notified:
+                continue
+            notified.add(job)
+            context.background.append(result)
+            emit_agent_event("paper_vectorization_completed", result=result)
+            state = "已完成" if result["status"] == "indexed" else "失败"
+            yield Activity("background", f"{job.paper_id} 正文向量化{state}。")
+
+        awaiting_indexing = indexing.unreported(notified)
         can_call_tools = any(remaining.values())
         reasoning_parts = []
         reasoning_field = "reasoning_content" if model.name == DEEPSEEK_MODEL else None
@@ -291,11 +307,12 @@ def stream_turn(
                 if summary := delta.get("analysis_summary"):
                     yield Activity("summary", summary)
                 if text := delta.get("content"):
-                    if not parts and has_text:
+                    if not awaiting_indexing and not parts and has_text:
                         yield "\n\n"
                     parts.append(text)
-                    has_text = True
-                    yield text
+                    if not awaiting_indexing:
+                        has_text = True
+                        yield text
 
                 for fragment in delta.get("tool_calls") or ():
                     merge_tool_call(calls, fragment)
@@ -308,10 +325,13 @@ def stream_turn(
             ):
                 raise ContextLimitError("模型输出已占满上下文容量。")
         except ContextLimitError as error:
-            emit_agent_event("context_overflow", phase="continuation" if parts else "model")
+            emit_agent_event("context_overflow", phase="continuation" if parts and not awaiting_indexing else "model")
             # 已执行的工具调用在 turn 中，未完成的流式工具片段由下次请求重新生成。
-            context.continuation += "".join(parts[resume_at:])
-            resume_at = len(parts)
+            if awaiting_indexing:
+                parts.clear()
+            else:
+                context.continuation += "".join(parts[resume_at:])
+                resume_at = len(parts)
             overflow = ContextLimitError(str(error))
             continue
         finally:
@@ -322,13 +342,28 @@ def stream_turn(
                 "model_request_completed", continued=bool(context.continuation) and len(parts) > resume_at,
             )
 
+        finishing = not calls and finish_reason != "tool_calls"
+        if finishing and awaiting_indexing:
+            pending = [job.future for job in awaiting_indexing if not job.future.done()]
+            if pending:
+                yield Activity("background", f"等待 {len(pending)} 个后台论文向量任务，结果返回后继续回答。")
+                wait(pending)
+            # 工具历史保留。后台结果进入下一次模型请求后，再生成最终回答。
+            parts.clear()
+            continue
+
         assistant: JsonObject = {"role": "assistant", "content": "".join(parts)}
         if reasoning_field and (reasoning_parts or tools):
             assistant[reasoning_field] = "".join(reasoning_parts)
-        if not calls and finish_reason != "tool_calls":
+        if finishing:
             turn.append(assistant)
             cleaned = _prune_turn(turn, scoped_calls, clear_reasoning=had_notes or bool(scoped_calls))
+            if context.background:
+                messages[-1] = context.user_with_background(messages[-1])
             messages.extend(cleaned)
+            indexing.acknowledge(notified)
+            if knowledge.finish_requested:
+                indexing.clear()
             if manage_rag_knowledge and retained_knowledge is not None:
                 retained_knowledge.clear()
                 if not knowledge.finish_requested:
@@ -344,6 +379,11 @@ def stream_turn(
         if any(not call["id"] or not call["function"]["name"] for call in tool_calls):
             raise ModelError("模型返回的工具调用缺少标识或名称。")
 
+        if awaiting_indexing and assistant["content"]:
+            if has_text:
+                yield "\n\n"
+            yield assistant["content"]
+            has_text = True
         assistant["tool_calls"] = tool_calls
         turn.append(assistant)
         released = False

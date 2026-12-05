@@ -45,6 +45,14 @@ CREATE TABLE IF NOT EXISTS chunks (
     UNIQUE(document_id, ordinal)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(heading, text);
+CREATE TABLE IF NOT EXISTS paper_vector_jobs (
+    collection TEXT NOT NULL,
+    version_id TEXT NOT NULL REFERENCES documents(id),
+    status TEXT NOT NULL,
+    vectors_saved INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    PRIMARY KEY(collection, version_id)
+);
 """
 
 _TERMS = re.compile(r"[\u3400-\u9fff]+|(?:(?![\u3400-\u9fff])[^\W_])+")

@@ -5,13 +5,16 @@ from utils.agent import next_context_usage, stream_turn
 from utils.config import Config, ConfigError, load_config
 from utils.context_compression import HistoryCompression
 from utils.llm import JsonObject, ModelError, context_window
+from utils.rag.vectorization import VectorizationSession, resume_vectorization
 from utils.terminal import print_message_header, print_reply
 from utils.tools.local_file import mentioned_local_files
 
 
 def _chat(config: Config) -> int:
+    resume_vectorization(config.rag)
     messages: list[JsonObject] = []
     retained_knowledge: dict[str, JsonObject] = {}
+    indexing = VectorizationSession()
     history_compression = HistoryCompression(config.context_management.compression)
     limit = context_window(config.model)
 
@@ -34,6 +37,7 @@ def _chat(config: Config) -> int:
             return 0
         if prompt == "/end-task":
             retained_knowledge.clear()
+            indexing.clear()
             print("已清空当前研究任务保留的证据。")
             continue
 
@@ -49,6 +53,7 @@ def _chat(config: Config) -> int:
                 local_files=mentioned_local_files(prompt),
                 context_management=config.context_management, retained_knowledge=retained_knowledge,
                 history_compression=history_compression, context_limit=limit,
+                indexing=indexing,
             )
             print_reply(reply)
         except ModelError as error:
@@ -75,6 +80,7 @@ def main() -> int:
         prompt = args.prompt.strip()
         if not prompt:
             parser.error("请输入问题。")
+        resume_vectorization(config.rag)
         messages = [{"role": "user", "content": prompt}]
         reply = stream_turn(
             messages, arxiv_enabled=config.arxiv_enabled,

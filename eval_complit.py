@@ -23,7 +23,7 @@ from utils.rag.vectorization import resume_vectorization
 from utils.retry import retry_notices
 
 
-PROTOCOL_VERSION = 5
+PROTOCOL_VERSION = 6
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / ".complit"
 CREDENTIALS = ("DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY", "QDRANT_API_KEY", "SERPAPI_API_KEY", "HF_TOKEN")
 

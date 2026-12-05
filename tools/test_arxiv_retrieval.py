@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from utils import agent, config
 from utils.config import RetrievalOptions
+from utils.retry import MAX_ATTEMPTS
 from utils.tools import arxiv, retrieval
 
 
@@ -199,14 +200,15 @@ class RetrievalTests(unittest.TestCase):
         papers = [
             {"title": f"Paper {index}", "abstract": f"Abstract {index}"} for index in range(10)
         ]
+        failures = [
+            HTTPError(retrieval.DEFAULT_DASHSCOPE_BASE_URL, 429, "Too Many Requests", {}, BytesIO())
+            for _ in range(MAX_ATTEMPTS)
+        ]
         with TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True), patch.object(
             config, "ENV_FILE", Path(directory) / ".env",
         ), patch.object(arxiv, "_query_arxiv", return_value=papers), patch.object(
-            retrieval, "urlopen", side_effect=[
-                embedding_response([(1, 0)] * 10),
-                HTTPError(retrieval.DEFAULT_DASHSCOPE_BASE_URL, 429, "Too Many Requests", {}, BytesIO()),
-            ],
-        ) as embed:
+            retrieval, "urlopen", side_effect=[embedding_response([(1, 0)] * 10), *failures],
+        ) as embed, patch("utils.retry.time.sleep"):
             options = RetrievalOptions(hyde=True)
             preparation = {"hypothetical_abstract": "Hypothesis"}
             missing = arxiv.retrieve_arxiv("all:retrieval", 1, options=options, preparation=preparation)
@@ -216,7 +218,7 @@ class RetrievalTests(unittest.TestCase):
 
             config.ENV_FILE.write_text("DASHSCOPE_API_KEY=test-key\n", encoding="utf-8")
             result = arxiv.retrieve_arxiv("all:retrieval", 1, options=options, preparation=preparation)
-            self.assertEqual(embed.call_count, 2)
+            self.assertEqual(embed.call_count, 1 + MAX_ATTEMPTS)
         self.assertEqual(result["papers"], papers[:1])
         self.assertEqual(result["retrieval_steps"], [])
         self.assertIn("HTTP 429", result["notes"][0])

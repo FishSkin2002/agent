@@ -220,7 +220,11 @@ def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
     events: list[JsonObject] = []
 
     def record(event: str, details: JsonObject) -> None:
-        events.append({"event": event, "turn": index + 1, "elapsed": time.monotonic() - start, **details})
+        observed_at = details.pop("observed_at", None)
+        events.append({
+            "event": event, "turn": index + 1,
+            "elapsed": (time.monotonic() if observed_at is None else observed_at) - start, **details,
+        })
 
     turns = []
     final = ""

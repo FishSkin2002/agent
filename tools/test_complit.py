@@ -4,26 +4,29 @@ import json
 import sqlite3
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError, URLError
 
 import eval_complit
-from utils.agent import Activity
+from utils.agent import Activity, stream_turn
 from utils.complit import (
     DATASET, SETTINGS, DatasetVersionError, Sample, evaluate_sample, load_samples, normalize_arxiv, parse_answer,
     resolve_revision,
 )
 from utils.complit_metrics import summarize_metrics
-from utils.config import Config, ContextCompressionConfig, ContextManagementConfig, RagConfig, RetrievalOptions
+from utils.config import (
+    Config, ConfigError, ContextCompressionConfig, ContextManagementConfig, RagConfig, RetrievalOptions, _parse_config,
+)
 from utils.llm import ContextLimitError, ModelError
 from utils.observability import emit_agent_event, tool_content_digest
 from utils.rag.qdrant import QdrantFulltext
-from utils.tools.arxiv import SEARCH_ARXIV
+from utils.tools.arxiv import SEARCH_ARXIV, ArxivSearchError
 from utils.tools.arxiv_fulltext import READ_ARXIV
 from utils.tools.current_time import CURRENT_TIME
 from utils.tools.google import SEARCH_GOOGLE
@@ -316,6 +319,148 @@ def recorded_tool(name, result, *, call_id="tool-1", arguments=None):
         emit_agent_event("search_query", source="arxiv" if name == SEARCH_ARXIV else "google",
                          query=(arguments or {}).get("query", "sample"))
     emit_agent_event("tool_result", name=name, id=call_id, result=result, executed=True)
+
+
+class BackgroundRetrievalTests(unittest.TestCase):
+    def test_configurable_foreground_wait(self):
+        self.assertEqual(_parse_config({}).retrieval.foreground_wait_seconds, 20)
+        for seconds in (0, 0.25, 60):
+            config = _parse_config({"retrieval": {"foreground_wait_seconds": seconds}})
+            self.assertEqual(config.retrieval.foreground_wait_seconds, seconds)
+        for invalid in (-1, float("inf"), True, "20"):
+            with self.subTest(invalid=invalid), self.assertRaises(ConfigError):
+                _parse_config({"retrieval": {"foreground_wait_seconds": invalid}})
+
+    def test_resumes_after_one_result_while_another_search_is_still_running(self):
+        release_arxiv, release_google = Event(), Event()
+
+        def arxiv(**kwargs):
+            yield "arXiv query"
+            self.assertTrue(release_arxiv.wait(3))
+            return {"papers": [{"arxiv_id": GOLD}]}
+
+        def google(**kwargs):
+            self.assertTrue(release_google.wait(3))
+            return {"status": "no_match", "results": []}
+
+        responses = [
+            iter([tool_choice(SEARCH_ARXIV, "arxiv", {"query": QUESTION})]),
+            iter([tool_choice(SEARCH_GOOGLE, "google", {"query": QUESTION})]),
+            choices("First draft"), choices("Second draft"), choices(answer()),
+        ]
+        messages = [{"role": "user", "content": QUESTION}]
+        visible = []
+
+        def reach_wait(turn):
+            for part in turn:
+                if isinstance(part, str):
+                    visible.append(part)
+                elif part.kind == "background" and part.text.startswith("等待后台检索"):
+                    return
+            self.fail("The turn ended while a search was still running")
+
+        with (
+            patch("utils.agent.iter_arxiv_search", side_effect=arxiv),
+            patch("utils.agent.google_tool", return_value=({"function": {"name": SEARCH_GOOGLE}}, google)),
+            patch("utils.agent.stream_completion", side_effect=responses) as model,
+            closing(stream_turn(
+                messages, arxiv_enabled=True, google_search_enabled=True,
+                retrieval=RetrievalOptions(foreground_wait_seconds=0.01),
+            )) as turn,
+        ):
+            try:
+                reach_wait(turn)
+                self.assertEqual(model.call_count, 3)
+                self.assertEqual(len(messages), 1)
+                self.assertEqual(visible, [])
+                release_google.set()
+                reach_wait(turn)
+                self.assertEqual(model.call_count, 4)
+                tools = [message for message in model.call_args.args[0] if message["role"] == "tool"]
+                self.assertEqual([message["tool_call_id"] for message in tools], ["arxiv", "google"])
+                self.assertEqual([json.loads(message["content"])["status"] for message in tools], ["pending", "no_match"])
+                self.assertTrue(all(set(message) == {"role", "tool_call_id", "content"} for message in tools))
+                self.assertEqual(visible, [])
+                release_arxiv.set()
+                visible.extend(part for part in turn if isinstance(part, str))
+            finally:
+                release_arxiv.set()
+                release_google.set()
+
+        self.assertEqual(visible, [answer()])
+        self.assertEqual(model.call_count, 5)
+        self.assertEqual(messages[-1]["content"], answer())
+
+    def test_complit_preserves_retry_and_result_attribution_for_overlapping_searches(self):
+        backing_off, release_arxiv = Event(), Event()
+        attempts = 0
+
+        def backoff(seconds):
+            self.assertEqual(seconds, 60)
+            backing_off.set()
+            self.assertTrue(release_arxiv.wait(3))
+
+        def arxiv(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            emit_agent_event("search_query", source="arxiv", query=QUESTION)
+            emit_agent_event("retrieval_request", service="arxiv")
+            yield "arXiv query"
+            if attempts <= 3:
+                raise ArxivSearchError("Temporarily offline", retryable=True, kind="timeout")
+            alternate = "2401.00099"
+            emit_agent_event("search_candidates", source="arxiv", candidates=[alternate], raw_count=1)
+            return {"papers": [{"arxiv_id": alternate}]}
+
+        def google(**kwargs):
+            self.assertTrue(backing_off.wait(3))
+            emit_agent_event("search_query", source="google", query=QUESTION)
+            emit_agent_event("retrieval_request", service="serpapi")
+            emit_agent_event("search_candidates", source="google", candidates=[GOLD], raw_count=1)
+            return {"results": [{"url": f"https://arxiv.org/abs/{GOLD}"}]}
+
+        def model(request, *args, **kwargs):
+            tool_messages = [message for message in request if message["role"] == "tool"]
+            emit_agent_event("model_request", phase="agent", tool_inputs=[
+                {"id": message["tool_call_id"], "digest": tool_content_digest(message["content"])}
+                for message in tool_messages
+            ])
+            tools = [json.loads(message["content"]) for message in tool_messages]
+            if not tools:
+                return iter([tool_choice(SEARCH_ARXIV, "arxiv", {"query": QUESTION})])
+            if len(tools) == 1:
+                return iter([tool_choice(SEARCH_GOOGLE, "google", {"query": QUESTION})])
+            if "results" in tools[1]:
+                release_arxiv.set()
+            if any(tool.get("status") == "pending" for tool in tools):
+                return choices(answer(identifier="2401.00099"))
+            return choices(answer())
+
+        with (
+            patch("utils.agent.iter_arxiv_search", side_effect=arxiv),
+            patch("utils.agent.google_tool", return_value=({"function": {"name": SEARCH_GOOGLE}}, google)),
+            patch("utils.agent.stream_completion", side_effect=model),
+            patch("utils.retry.time.sleep", side_effect=backoff),
+        ):
+            try:
+                row = evaluate_sample(SAMPLE, Config(
+                    arxiv_enabled=True, google_search_enabled=True,
+                    retrieval=RetrievalOptions(foreground_wait_seconds=0.01),
+                ))
+            finally:
+                release_arxiv.set()
+
+        self.assertTrue(row["correct"])
+        self.assertEqual(row["turns"][0]["visible_answer"], answer())
+        metrics = row["retrieval"]
+        self.assertEqual(metrics["requests_by_service"], {"arxiv": 4, "serpapi": 1})
+        self.assertEqual(metrics["network_retries"], 3)
+        self.assertEqual(metrics["target_discovery_calls"], 2)
+        self.assertTrue(metrics["target_exposed"])
+        self.assertEqual(metrics["cross_source_fallbacks"], 0)
+        self.assertEqual([search["raw_candidate_rankings"] for search in metrics["searches"]], [[["2401.00099"]], [[GOLD]]])
+        completed = [event["name"] for event in row["events"] if event["event"] == "tool_result"]
+        self.assertEqual(completed, [SEARCH_GOOGLE, SEARCH_ARXIV])
 
 
 class MetricsTests(unittest.TestCase):

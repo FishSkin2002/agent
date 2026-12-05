@@ -30,6 +30,7 @@ context_management:
     protected_turns: 3    # 默认完整保留的近期已完成轮数，可逐轮降至 0
 
 retrieval:
+  foreground_wait_seconds: 20  # 单次检索最多同步等待的秒数，0 表示立即继续
   rewrite: true  # 提示模型在调用工具前改写英文检索词
   expand: true   # 提示模型在调用工具前补充同义词、缩写和相关术语
   hyde: false    # 在线 arXiv 用于重排，正文库用于向量召回

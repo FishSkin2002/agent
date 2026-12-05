@@ -139,12 +139,24 @@ class ExecutionTrace:
         self.model_calls = []
         self.submitted_tools = set()
         active = None
+        concurrent: dict[tuple[int, int], ToolRun] = {}
         current_request = None
         for item in self.events:
             kind = item["event"]
+            run_id = item.get("tool_run_id")
             if kind == "tool_call":
-                active = ToolRun(item)
-                self.tools.append(active)
+                tool = ToolRun(item)
+                self.tools.append(tool)
+                if run_id is None:
+                    active = tool
+                else:
+                    concurrent[item["turn"], run_id] = tool
+            elif run_id is not None:
+                key = (item["turn"], run_id)
+                if kind == "tool_result":
+                    concurrent.pop(key).finish = item
+                else:
+                    concurrent[key].events.append(item)
             elif kind == "tool_result" and active is not None:
                 active.finish = item
                 active = None
@@ -196,38 +208,32 @@ class ExecutionTrace:
         first_discovery = None
         per_search = []
         reranks = []
-        # One fallback is attributed to the first subsequent query from a different source.
-        failed_source = None
-        fallback_count = 0
+        search_timeline = []
         retries = []
         for index, tool in enumerate(searches, start=1):
             source = tool.source
-            if failed_source and failed_source != source and tool.matching("search_query"):
-                fallback_count += 1
-                failed_source = None
-            if tool.failed:
-                failed_source = source
-            elif failed_source == source:
-                failed_source = None
-
             raw_lists = tool.matching("search_candidates")
             raw_rankings = [_paper_ranking(item["candidates"]) for item in raw_lists]
             returned_list = tool.returned
             for item, raw_ids in zip(raw_lists, raw_rankings, strict=True):
                 candidates.update(filter(None, raw_ids))
-                if target and target in raw_ids and first_discovery is None:
-                    first_discovery = (index, item["elapsed"])
+                if target and target in raw_ids and (first_discovery is None or item["elapsed"] < first_discovery):
+                    first_discovery = item["elapsed"]
             candidates.update(filter(None, returned_list))
             returned.update(filter(None, returned_list))
             if self._was_submitted(tool):
                 exposed.update(filter(None, returned_list))
-            if target and target in returned_list and first_discovery is None:
-                first_discovery = (index, tool.finish["elapsed"])
+            if target and target in returned_list and (first_discovery is None or tool.finish["elapsed"] < first_discovery):
+                first_discovery = tool.finish["elapsed"]
             observed_rank = _rank(target, returned_list) if target else None
             if target:
                 first_by_source.setdefault(source, rank_metrics(observed_rank))
             searches_issued = tool.matching("search_query")
             ended = tool.finish or next(iter(tool.matching("turn_error")), None)
+            if searches_issued:
+                search_timeline.append((tool.start["elapsed"], "start", source, False))
+            if ended:
+                search_timeline.append((ended["elapsed"], "finish", source, tool.failed))
             per_search.append({
                 "source": source, "turn": tool.start["turn"], "logical_search_number": index,
                 "retrieval_plans": tool.matching("search_plan"), "queries": searches_issued,
@@ -272,6 +278,18 @@ class ExecutionTrace:
             )
             retries.append((retried, not tool.failed and not exhausted, exhausted))
 
+        failed_source = None
+        fallback_count = 0
+        for _, stage, source, failed in sorted(search_timeline, key=lambda item: item[0]):
+            if stage == "start" and failed_source and failed_source != source:
+                fallback_count += 1
+                failed_source = None
+            elif stage == "finish":
+                if failed:
+                    failed_source = source
+                elif failed_source == source:
+                    failed_source = None
+
         network_retries = 0
         for tool in executed:
             after_retry = False
@@ -303,7 +321,7 @@ class ExecutionTrace:
                     read_papers.update(identifiers)
                     if self._was_submitted(tool):
                         exposed.update(identifiers)
-                    if target in identifiers and first_discovery and tool.start["elapsed"] >= first_discovery[1]:
+                    if target in identifiers and first_discovery is not None and tool.start["elapsed"] >= first_discovery:
                         target_read_after_recall = True
             elif target and normalize_arxiv(tool.arguments.get("arxiv_id")) == target:
                 target_read_failed_for_network |= any(event["kind"] in {
@@ -358,8 +376,9 @@ class ExecutionTrace:
             "target_exposed": target_exposed,
             "target_read": target in read_papers if target else None,
             "target_read_after_recall": target_read_after_recall if target else None,
-            "target_discovery_calls": first_discovery[0] if first_discovery else None,
-            "target_discovery_seconds": first_discovery[1] if first_discovery else None,
+            "target_discovery_calls": sum(tool.start["elapsed"] <= first_discovery for tool in searches)
+            if first_discovery is not None else None,
+            "target_discovery_seconds": first_discovery,
             "unique_candidates": len(candidates) if target else None,
             "candidate_ids": sorted(candidates), "returned_ids": sorted(returned),
             "exposed_ids": sorted(exposed), "read_ids": sorted(read_papers),

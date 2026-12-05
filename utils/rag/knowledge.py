@@ -117,6 +117,8 @@ def open_knowledge(path: Path, *, writable: bool = False):
 
 
 def save_document(db: sqlite3.Connection, document: Document, chunks: list[Passage] | None = None) -> str:
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
     existing = db.execute(
         "SELECT rowid, ingested_at, title, summary, metadata, content_hash FROM documents WHERE id = ?", (document.id,),
     ).fetchone()

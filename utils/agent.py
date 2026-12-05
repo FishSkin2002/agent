@@ -1,12 +1,12 @@
 import json
 import sqlite3
-import time
 from collections.abc import Callable, Generator, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from queue import Empty, Queue
+from time import monotonic
 from typing import Literal
 
 from .config import DEEPSEEK_MODEL, Config, ContextManagementConfig, ModelConfig, RagConfig, RetrievalOptions
@@ -33,6 +33,7 @@ from .tools.task_knowledge import (
 
 
 TOOL_CALLS_PER_TURN = 10
+BACKGROUND_IDLE_SECONDS = 20 * 60
 RETRIED_TOOLS = frozenset({SEARCH_ARXIV, SEARCH_GOOGLE, SEARCH_KNOWLEDGE, READ_ARXIV})
 SEARCH_RETRIES_EXHAUSTED = "network_retries_exhausted"
 _retrieval_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="retrieval")
@@ -58,7 +59,7 @@ class _RetrievalCall:
     deferred: bool = False
 
 
-_RetrievalUpdates = Queue[tuple[int, float, Activity | _RetrievalEvent | Future[JsonObject] | None]]
+_BackgroundUpdates = Queue[tuple[int, float, Activity | _RetrievalEvent | Future[JsonObject] | VectorizationJob]]
 
 
 def _stream_search(function: JsonObject, options: RetrievalOptions) -> Generator[Activity, None, JsonObject]:
@@ -111,11 +112,11 @@ def _run_retrieval(function: JsonObject, handler: Callable) -> Generator[Activit
                 schedule.wait(delay)
 
 
-def _submit_retrieval(function: JsonObject, handler: Callable, run_id: int, updates: _RetrievalUpdates) -> None:
+def _submit_retrieval(function: JsonObject, handler: Callable, run_id: int, updates: _BackgroundUpdates) -> None:
     observed = observing_agent()
 
     def publish(update: Activity | _RetrievalEvent | Future[JsonObject]) -> None:
-        updates.put((run_id, time.monotonic(), update))
+        updates.put((run_id, monotonic(), update))
 
     def run() -> JsonObject:
         observer = observe_agent(lambda name, details: publish(_RetrievalEvent(name, details))) if observed else nullcontext()
@@ -297,39 +298,76 @@ def stream_turn(
     resume_at = 0
     overflow = None
     notified: set[VectorizationJob] = set()
-    watched_indexing: set[Future[JsonObject]] = set()
-    updates: _RetrievalUpdates = Queue()
+    watched_indexing: set[VectorizationJob] = set()
+    updates: _BackgroundUpdates = Queue()
     pending_retrievals: dict[int, _RetrievalCall] = {}
     retrieval_run_id = 0
+    last_progress: float | None = None
 
-    def wake_for_indexing(_: Future[JsonObject]) -> None:
-        updates.put((0, time.monotonic(), None))
+    def made_progress(at: float) -> None:
+        nonlocal last_progress
+        last_progress = at if last_progress is None else max(last_progress, at)
 
-    def receive_retrievals(
-        *, timeout: float | None = 0, until: int | None = None,
-        wake_on_completion: bool = False, vector_futures: tuple[Future[JsonObject], ...] = (),
+    def idle_deadline() -> float | None:
+        if last_progress is not None and (pending_retrievals or watched_indexing - notified):
+            return last_progress + BACKGROUND_IDLE_SECONDS
+        return None
+
+    def idle_expired() -> bool:
+        deadline = idle_deadline()
+        return deadline is not None and monotonic() >= deadline
+
+    def watch_indexing() -> None:
+        for job in indexing.unreported(watched_indexing):
+            if last_progress is None:
+                made_progress(monotonic())
+            watched_indexing.add(job)
+            job.future.add_done_callback(lambda _, job=job: updates.put((0, monotonic(), job)))
+
+    def store_retrieval_result(run_id: int, job: _RetrievalCall, result: JsonObject, observed_at: float) -> None:
+        emit_agent_event("tool_result", name=job.name, id=job.call_id, result=result, executed=True,
+                         tool_run_id=run_id, observed_at=observed_at)
+        # 压缩会重新构建 turn，按内部标识找到原工具消息。
+        message = next(message for message in turn if message.get("pending_retrieval") == run_id)
+        message["content"] = json.dumps(result, ensure_ascii=False)
+        del message["pending_retrieval"]
+
+    def receive_background(
+        *, timeout: float | None = 0, until: int | None = None, wake_on_completion: bool = False,
     ) -> Iterator[Activity]:
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = None if timeout is None else monotonic() + timeout
         while True:
-            queue_timeout = None if deadline is None else max(0, deadline - time.monotonic())
+            idle = idle_deadline()
+            deadlines = [value for value in (deadline, idle) if value is not None]
+            queue_timeout = max(0, min(deadlines) - monotonic()) if deadlines else None
             try:
                 run_id, observed_at, update = updates.get(timeout=queue_timeout)
             except Empty:
+                return
+            if idle is not None and observed_at > idle:
                 return
             if isinstance(update, Activity):
                 yield update
             elif isinstance(update, _RetrievalEvent):
                 emit_agent_event(update.name, tool_run_id=run_id, observed_at=observed_at, **update.details)
-            elif update is None:
-                if wake_on_completion and any(future.done() for future in vector_futures):
+            elif isinstance(update, VectorizationJob):
+                result = update.future.result()
+                made_progress(observed_at)
+                notified.add(update)
+                context.background.append(result)
+                emit_agent_event("paper_vectorization_completed", result=result, observed_at=observed_at)
+                state = "已完成" if result["status"] == "indexed" else "失败"
+                yield Activity("background", f"{update.paper_id} 正文向量化{state}。")
+                if wake_on_completion:
                     return
             else:
                 job = pending_retrievals.pop(run_id)
                 result = update.result()
-                emit_agent_event("tool_result", name=job.name, id=job.call_id, result=result, executed=True,
-                                 tool_run_id=run_id, observed_at=observed_at)
+                made_progress(observed_at)
+                store_retrieval_result(run_id, job, result, observed_at)
                 if job.indexing is not None:
                     indexing.adopt(job.indexing)
+                    watch_indexing()
                 if job.name in recall_tools:
                     knowledge.register_sources(result)
                 if result.get("status") == SEARCH_RETRIES_EXHAUSTED and job.name not in disabled_tools:
@@ -337,32 +375,48 @@ def stream_turn(
                     disabled_tools.add(job.name)
                     emit_agent_event("tool_disabled", name=job.name)
                     context.tools = [tool for tool, _ in configured if tool["function"]["name"] not in disabled_tools]
-                # 压缩会重新构建 turn，按内部标识找到原工具消息。
-                message = next(message for message in turn if message.get("pending_retrieval") == run_id)
-                message["content"] = json.dumps(result, ensure_ascii=False)
-                del message["pending_retrieval"]
                 if job.deferred:
                     state = "失败" if result.get("error") or result.get("status") == "unavailable" else "已完成"
                     yield Activity("background", f"{job.name} 后台调用{state}。")
                 if wake_on_completion or until == run_id:
                     return
-            if until is not None and deadline is not None and time.monotonic() >= deadline:
+            if until is not None and deadline is not None and monotonic() >= deadline:
                 return
 
+    watch_indexing()
     while True:
-        yield from receive_retrievals()
-        for job, result in indexing.completed().items():
-            if job in notified:
-                continue
-            notified.add(job)
-            context.background.append(result)
-            emit_agent_event("paper_vectorization_completed", result=result)
-            state = "已完成" if result["status"] == "indexed" else "失败"
-            yield Activity("background", f"{job.paper_id} 正文向量化{state}。")
-
-        awaiting_indexing = indexing.unreported(notified)
+        yield from receive_background()
+        awaiting_indexing = watched_indexing - notified
         awaiting_results = bool(awaiting_indexing or pending_retrievals)
-        can_call_tools = any(remaining.values())
+        closing_for_timeout = idle_expired()
+        if closing_for_timeout:
+            expired_at = monotonic()
+            timeout_error = {"status": "timeout", "error": "本轮等待后台任务超时。"}
+            timed_out = {
+                "retrievals": [{"tool": job.name, "tool_call_id": job.call_id} for job in pending_retrievals.values()],
+                "paper_vectorization": sorted(job.paper_id for job in awaiting_indexing),
+            }
+            emit_agent_event("background_idle_timeout", idle_seconds=BACKGROUND_IDLE_SECONDS,
+                             retrieval_count=len(pending_retrievals), vectorization_count=len(awaiting_indexing))
+            for run_id, job in pending_retrievals.items():
+                store_retrieval_result(run_id, job, timeout_error, expired_at)
+            pending_retrievals.clear()
+            for job in sorted(awaiting_indexing, key=lambda job: (job.paper_id, job.id)):
+                context.background.append({**job.pending(), **timeout_error})
+            indexing.acknowledge(awaiting_indexing)
+            watched_indexing.difference_update(awaiting_indexing)
+            awaiting_results = False
+            context.tools = []
+            context.instruction += (
+                f"\n\n本轮以下后台任务已超时。\n{json.dumps(timed_out, ensure_ascii=False)}\n"
+                "请按用户要求的格式，依据已收到的证据直接给出最终回答，并说明未完成的部分。证据不足时请说明暂无法确认。"
+            )
+            parts.clear()
+            resume_at = 0
+            context.continuation = ""
+            overflow = None
+            yield Activity("background", "后台任务等待超时，正在用已收到的结果完成本轮回答。")
+        can_call_tools = not closing_for_timeout and any(remaining.values())
         reasoning_parts = []
         reasoning_field = "reasoning_content" if model.name == DEEPSEEK_MODEL else None
         calls: dict[int, JsonObject] = {}
@@ -384,6 +438,10 @@ def stream_turn(
                 request, context.tools, tool_choice=tool_choice, model=model, include_usage=include_usage,
             )
             for choice in choices:
+                if awaiting_results and idle_expired():
+                    if close := getattr(choices, "close", None):
+                        close()
+                    break
                 if "usage" in choice:
                     total = choice["usage"].get("total_tokens")
                     if type(total) is int and total >= 0:
@@ -418,6 +476,8 @@ def stream_turn(
                 raise ContextLimitError("模型输出已占满上下文容量。")
         except ContextLimitError as error:
             emit_agent_event("context_overflow", phase="continuation" if parts and not awaiting_results else "model")
+            if closing_for_timeout:
+                raise
             # 已执行的工具调用在 turn 中，未完成的流式工具片段由下次请求重新生成。
             if awaiting_results:
                 parts.clear()
@@ -426,9 +486,17 @@ def stream_turn(
                 resume_at = len(parts)
             overflow = ContextLimitError(str(error))
             continue
+        except ModelError:
+            if not awaiting_results or not idle_expired():
+                raise
+            parts.clear()
+            continue
         finally:
             del request
 
+        if awaiting_results and idle_expired():
+            parts.clear()
+            continue
         if finish_reason in {"stop", "tool_calls"}:
             emit_agent_event(
                 "model_request_completed", continued=bool(context.continuation) and len(parts) > resume_at,
@@ -436,18 +504,11 @@ def stream_turn(
 
         finishing = not calls and finish_reason != "tool_calls"
         if finishing and awaiting_results:
-            vector_futures = tuple(job.future for job in awaiting_indexing)
             if pending_retrievals:
-                if not any(future.done() for future in vector_futures):
-                    for future in vector_futures:
-                        if future not in watched_indexing:
-                            watched_indexing.add(future)
-                            future.add_done_callback(wake_for_indexing)
-                    yield Activity("background", "等待后台检索或论文向量任务，结果返回后继续回答。")
-                    yield from receive_retrievals(timeout=None, wake_on_completion=True, vector_futures=vector_futures)
-            elif pending := [future for future in vector_futures if not future.done()]:
-                yield Activity("background", f"等待 {len(pending)} 个后台论文向量任务，结果返回后继续回答。")
-                wait(pending)
+                yield Activity("background", "等待后台检索或论文向量任务，结果返回后继续回答。")
+            else:
+                yield Activity("background", f"等待 {len(awaiting_indexing)} 个后台论文向量任务，结果返回后继续回答。")
+            yield from receive_background(timeout=None, wake_on_completion=True)
             # 工具历史保留。后台结果进入下一次模型请求后，再生成最终回答。
             parts.clear()
             continue
@@ -488,20 +549,23 @@ def stream_turn(
         turn.append(assistant)
         released = False
         for call in tool_calls:
-            yield from receive_retrievals()
+            yield from receive_background()
             function = call["function"]
             name = function["name"]
             if name in scoped_tools:
                 scoped_calls.add(call["id"])
             if name == RETAIN_KNOWLEDGE:
                 retain_calls.add(call["id"])
-            executed = bool(remaining.get(name))
+            expired = idle_expired()
+            executed = not expired and bool(remaining.get(name))
             background = executed and name in RETRIED_TOOLS
             if background:
                 retrieval_run_id += 1
             emit_agent_event("tool_call", name=name, id=call["id"], arguments=function["arguments"], executed=executed,
                              tool_run_id=retrieval_run_id if background else None)
-            if name not in handlers:
+            if expired:
+                result = {"status": "not_started", "error": "本轮后台任务等待超时，未执行该调用。"}
+            elif name not in handlers:
                 result = {"error": "该工具未启用或不存在。"}
             elif name in disabled_tools:
                 result = {"error": "该工具本轮的重试已耗尽，请使用其他可用来源。"}
@@ -511,6 +575,8 @@ def stream_turn(
                 remaining[name] -= 1
                 handler = handlers[name]
                 if background:
+                    if last_progress is None:
+                        made_progress(monotonic())
                     job_indexing = None
                     if name == READ_ARXIV and rag.enabled and rag.paper_fulltext:
                         job_indexing = VectorizationSession()
@@ -523,13 +589,19 @@ def stream_turn(
                         }, ensure_ascii=False),
                     })
                     _submit_retrieval(function, handler, retrieval_run_id, updates)
-                    yield from receive_retrievals(timeout=retrieval.foreground_wait_seconds, until=retrieval_run_id)
+                    yield from receive_background(timeout=retrieval.foreground_wait_seconds, until=retrieval_run_id)
                     if job := pending_retrievals.get(retrieval_run_id):
                         job.deferred = True
                         emit_agent_event("retrieval_deferred", name=name, tool_run_id=retrieval_run_id)
                         yield Activity("background", f"{name} 正在后台运行，可以继续其他工作。")
                     continue
                 result = yield from _run_tool(function, handler)
+                finished_at = monotonic()
+                if not result.get("error") and result.get("status") not in {"failed", "timeout", "unavailable"}:
+                    if idle_expired():
+                        yield from receive_background()
+                    if (deadline := idle_deadline()) is None or finished_at <= deadline:
+                        made_progress(finished_at)
             emit_agent_event("tool_result", name=name, id=call["id"], result=result, executed=executed)
             if name in recall_tools:
                 knowledge.register_sources(result)

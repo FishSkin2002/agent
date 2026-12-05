@@ -462,6 +462,42 @@ class BackgroundRetrievalTests(unittest.TestCase):
         completed = [event["name"] for event in row["events"] if event["event"] == "tool_result"]
         self.assertEqual(completed, [SEARCH_GOOGLE, SEARCH_ARXIV])
 
+    def test_idle_timeout_forces_one_tool_free_completion_and_cannot_score_as_abstention(self):
+        release_arxiv = Event()
+        stopped_answer = answer("", "", "No matching paper satisfies the constraints.")
+
+        def arxiv(**kwargs):
+            yield "arXiv query"
+            self.assertTrue(release_arxiv.wait(3))
+            return {"papers": [{"arxiv_id": GOLD}]}
+
+        replies = [iter([tool_choice(SEARCH_ARXIV, "arxiv", {"query": QUESTION})]), choices("Draft"), choices(stopped_answer)]
+        with (
+            patch("utils.agent.iter_arxiv_search", side_effect=arxiv),
+            patch("utils.agent.stream_completion", side_effect=replies) as model,
+            patch("utils.agent.BACKGROUND_IDLE_SECONDS", 0.05),
+        ):
+            try:
+                row = evaluate_sample(UNMET, Config(
+                    arxiv_enabled=True, retrieval=RetrievalOptions(foreground_wait_seconds=0),
+                ))
+            finally:
+                release_arxiv.set()
+
+        self.assertEqual(model.call_count, 3)
+        request, tools = model.call_args.args
+        self.assertEqual(model.call_args.kwargs["tool_choice"], "none")
+        self.assertEqual(tools, [])
+        self.assertIn("请按用户要求的格式", request[0]["content"])
+        result = next(message for message in request if message["role"] == "tool")
+        self.assertEqual(result["tool_call_id"], "arxiv")
+        self.assertEqual(json.loads(result["content"])["status"], "timeout")
+        self.assertEqual(row["raw_final_answer"], stopped_answer)
+        self.assertEqual(row["turns"][0]["visible_answer"], stopped_answer)
+        self.assertFalse(row["correct"])
+        self.assertEqual(row["failure_type"], "tool_failure")
+        self.assertEqual(sum(event["event"] == "background_idle_timeout" for event in row["events"]), 1)
+
 
 class MetricsTests(unittest.TestCase):
     def test_every_enabled_tool_has_ten_calls_per_turn(self):

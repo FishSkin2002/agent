@@ -177,6 +177,9 @@ class ExecutionTrace:
                 current_request = None
 
     def turn_failure(self, turn: int) -> bool:
+        if any(item["event"] == "background_idle_timeout" and item["turn"] == turn and item["retrieval_count"]
+               for item in self.events):
+            return True
         errors = {}
         for tool in self.tools:
             if tool.start["turn"] == turn and tool.name in RETRIEVAL_TOOLS and tool.start.get("executed", True):

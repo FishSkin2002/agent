@@ -249,9 +249,13 @@ def _fit_current(
 class HistoryCompression:
     """超限时用压缩结果替换会话，仅保留一份滚动摘要。"""
 
-    def __init__(self, options: ContextCompressionConfig) -> None:
+    def __init__(self, options: ContextCompressionConfig, *, summary: str = "") -> None:
         self._options = options
-        self._summary = ""
+        self._summary = summary
+
+    @property
+    def summary(self) -> str:
+        return self._summary
 
     def project(self, history: list[JsonObject]) -> list[JsonObject]:
         return _with_summary(history, self._summary)

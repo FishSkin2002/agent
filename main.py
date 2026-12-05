@@ -6,7 +6,7 @@ from utils.config import Config, ConfigError, load_config
 from utils.context_compression import HistoryCompression
 from utils.llm import JsonObject, ModelError, context_window
 from utils.rag.vectorization import VectorizationSession, resume_vectorization
-from utils.terminal import print_message_header, print_reply
+from utils.terminal import print_message_header, print_reply, run_cli
 from utils.tools.local_file import mentioned_local_files
 
 
@@ -104,4 +104,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    run_cli(main)

@@ -1,7 +1,10 @@
+import os
 import re
 import sys
-from collections.abc import Iterator
+import traceback
+from collections.abc import Callable, Iterator
 from io import StringIO
+from typing import NoReturn
 
 from rich.console import Console, Group
 from rich.live import Live
@@ -33,6 +36,23 @@ ARXIV_QUERY_TOKEN = re.compile(
     r'|(?P<grouping>\(\s*|\s*\))',
     re.IGNORECASE,
 )
+
+
+def run_cli(main: Callable[[], int]) -> NoReturn:
+    """Run the CLI and exit after its resources have been closed."""
+    try:
+        status = main()
+    except KeyboardInterrupt:
+        status = 130
+    except Exception:
+        traceback.print_exc()
+        status = 1
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    finally:
+        # The executor shutdown hook would wait for running network requests and retry sleeps.
+        os._exit(status)
 
 
 def print_message_header(role: str, *, context: tuple[int | None, int | None] | None = None) -> None:

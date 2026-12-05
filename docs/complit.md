@@ -12,6 +12,8 @@ python eval_complit.py --setting all --config default
 
 脚本通过 Hugging Face Datasets 读取 `dayoon/CompLit` 的 `test` split，只加载所选子集的评测标注。每个子集先按学科筛选，再按样本 ID 排序，用 `--seed` 打乱，最后应用 `--limit`。分支和标签在首跑时解析为固定提交 SHA。续跑沿用同一提交与样本顺序，离线缓存也要通过提交 SHA 校验。[CompLit 数据卡](https://huggingface.co/datasets/dayoon/CompLit)
 
+查询数据版本和下载数据均沿用 Hugging Face 的默认认证。可以使用 `hf auth login` 保存的凭据或设置好的 `HF_TOKEN`。未登录时也可匿名下载公开的 CompLit 数据集。
+
 | 子集 | 样本数 | 任务 |
 | --- | ---: | --- |
 | `standard` | 350 | 找到满足多项约束的论文 |

@@ -2,6 +2,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from threading import TIMEOUT_MAX
 from urllib.parse import urlsplit
 
 import yaml
@@ -31,6 +32,7 @@ class RetrievalOptions:
     rewrite: bool = False
     expand: bool = False
     hyde: bool = False
+    foreground_wait_seconds: float = 20
 
 
 @dataclass(frozen=True)
@@ -200,6 +202,9 @@ def _parse_config(config: object) -> Config:
         raise ConfigError("配置内容必须是一个映射。")
     tools = _read_switches(config, "tools", ("arxiv", "current_time", "arxiv_fulltext", "google_search"))
     retrieval = _read_switches(config, "retrieval", ("rewrite", "expand", "hyde"))
+    wait_seconds = config.get("retrieval", {}).get("foreground_wait_seconds", RetrievalOptions().foreground_wait_seconds)
+    if type(wait_seconds) not in (int, float) or not 0 <= wait_seconds <= TIMEOUT_MAX:
+        raise ConfigError(f"retrieval.foreground_wait_seconds 必须是 0 至 {TIMEOUT_MAX:g} 之间的秒数。")
     rag = _read_rag(config)
     context_management = _read_context_management(config)
     if "arxiv_fulltext" not in config.get("tools", {}):
@@ -208,7 +213,8 @@ def _parse_config(config: object) -> Config:
         legacy_google = _read_switches(config, "rag", ("google_search",))["google_search"]
         tools["google_search"] = legacy_google and rag.enabled and rag.general
     return Config(
-        arxiv_enabled=tools["arxiv"], retrieval=RetrievalOptions(**retrieval), model=_read_model(config),
+        arxiv_enabled=tools["arxiv"],
+        retrieval=RetrievalOptions(**retrieval, foreground_wait_seconds=wait_seconds), model=_read_model(config),
         current_time_enabled=tools["current_time"], rag=rag, arxiv_fulltext_enabled=tools["arxiv_fulltext"],
         google_search_enabled=tools["google_search"], context_management=context_management,
     )

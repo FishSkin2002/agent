@@ -303,6 +303,86 @@ class PaperVectorizationTests(unittest.TestCase):
         self.assertEqual(messages[-1]["content"], "Final")
         self.assertEqual(indexing.completed(), {})
 
+    def test_successful_sync_and_async_calls_restart_idle_timer_and_ignore_late_result(self):
+        indexing = VectorizationSession()
+        first = VectorizationJob("indexed-job", "first-paper", Future())
+        last = VectorizationJob("late-job", "last-paper", Future())
+        indexing.track(first)
+        indexing.track(last)
+        now = 100
+        messages = [{"role": "user", "content": "Index both papers and check the time."}]
+        calls = []
+
+        def model(request, tools, **kwargs):
+            nonlocal now
+            calls.append((request, tools, kwargs["tool_choice"]))
+            if len(calls) == 1:
+                now = 1_200
+                return tool_call(CURRENT_TIME, {})
+            if len(calls) == 2:
+                now = 2_300
+                first.future.set_result({**first.pending(), "status": "indexed"})
+                return reply("Draft before seeing first result")
+            if len(calls) == 3:
+                now = 3_400
+                return reply("Draft before deadline")
+            return reply("Partial final answer")
+
+        with (
+            patch("utils.agent.monotonic", side_effect=lambda: now),
+            patch("utils.agent.get_current_time", return_value={"time": "12:00"}),
+            patch("utils.agent.stream_completion", side_effect=model),
+            closing(stream_turn(messages, arxiv_enabled=False, current_time_enabled=True, indexing=indexing)) as turn,
+        ):
+            for part in turn:
+                if isinstance(part, Activity) and part.text.startswith("等待 1 个后台论文向量任务"):
+                    break
+            else:
+                self.fail("The updated deadline should allow the turn to wait for the remaining job")
+            self.assertEqual(len(calls), 3)
+            self.assertIn('"status": "indexed"', str(calls[2][0]))
+            self.assertTrue(calls[2][1])
+            self.assertEqual(len(messages), 1)
+            now = 3_501
+            last.future.set_result({**last.pending(), "status": "indexed"})
+            output = list(turn)
+
+        self.assertEqual([part for part in output if isinstance(part, str)], ["Partial final answer"])
+        self.assertEqual(len(calls), 4)
+        request, tools, choice = calls[-1]
+        self.assertEqual((tools, choice), ([], "none"))
+        self.assertIn('"job_id": "late-job", "paper_id": "last-paper", "status": "timeout"', str(request))
+        self.assertEqual(indexing.completed(), {})
+
+    def test_failed_sync_tool_does_not_extend_deadline_and_expired_turn_skips_new_calls(self):
+        indexing = VectorizationSession()
+        job = VectorizationJob("pending-job", PAPER_ID, Future())
+        indexing.track(job)
+        now = 0
+
+        def model(request, tools, **kwargs):
+            nonlocal now
+            if kwargs["tool_choice"] == "none":
+                return reply("Timeout final")
+            if now >= 1_200:
+                self.fail("An extra tool-enabled request ran after the deadline")
+            now = 1_199 if now == 0 else 1_200
+            return tool_call(CURRENT_TIME, {})
+
+        with (
+            patch("utils.agent.monotonic", side_effect=lambda: now),
+            patch("utils.agent.get_current_time", return_value={"error": "Unavailable"}) as time_tool,
+            patch("utils.agent.stream_completion", side_effect=model) as stream,
+        ):
+            output = list(stream_turn([{"role": "user", "content": "Check the time."}], arxiv_enabled=False,
+                                      current_time_enabled=True, indexing=indexing))
+
+        time_tool.assert_called_once()
+        self.assertEqual(stream.call_count, 3)
+        self.assertEqual([part for part in output if isinstance(part, str)], ["Timeout final"])
+        self.assertFalse(job.future.done())
+        self.assertEqual(indexing.unreported(set()), [])
+
     def test_complit_scores_the_answer_after_indexing_finishes_during_a_draft(self):
         future = Future()
         job = VectorizationJob("paper-job", PAPER_ID, future)

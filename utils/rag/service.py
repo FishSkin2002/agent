@@ -363,7 +363,6 @@ def _ingest_paper(
     indexing: vectorization.VectorizationSession | None,
 ) -> tuple[str, str, list[str], JsonObject | None]:
     with open_knowledge(options.db_path, writable=True) as db, db:
-        db.execute("BEGIN IMMEDIATE")
         save_document(db, document)
         stored = dict(find_paper(db, document.id))
     ingested_at = stored["ingested_at"]

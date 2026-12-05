@@ -55,6 +55,9 @@ class VectorizationSession:
     def unreported(self, notified: set[VectorizationJob]) -> list[VectorizationJob]:
         return [job for job in self._pending if job not in notified]
 
+    def adopt(self, other: "VectorizationSession") -> None:
+        self._pending.update(other._pending)
+
     def acknowledge(self, completed: set[VectorizationJob]) -> None:
         for job in completed:
             self.forget(job)

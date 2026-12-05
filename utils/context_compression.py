@@ -95,7 +95,9 @@ class TurnContext:
     def assemble(self, history: list[JsonObject]) -> list[JsonObject]:
         if self.background:
             history = [*history[:-1], self.user_with_background(history[-1])]
-        request = model_messages([*history, *self.turn], len(history) - 1, self.instruction, self.notes)
+        turn = [{key: value for key, value in message.items() if key != "pending_retrieval"}
+                if "pending_retrieval" in message else message for message in self.turn]
+        request = model_messages([*history, *turn], len(history) - 1, self.instruction, self.notes)
         if self.continuation:
             request.extend([
                 {"role": "assistant", "content": self.continuation},
@@ -191,7 +193,7 @@ def _fit_current(
     active: TurnContext, used: int, target: float, count: Callable[[], int], model: ModelConfig, limit: int | None,
 ) -> tuple[int, int]:
     compressed_results = 0
-    fields = [(msg, "content") for msg in active.turn if msg["role"] == "tool"]
+    fields = [(msg, "content") for msg in active.turn if msg["role"] == "tool" and "pending_retrieval" not in msg]
     fields.extend((note, "note") for note in active.notes.values())
     for record, key in sorted(fields, key=lambda field: len(field[0][field[1]]), reverse=True):
         original = record[key]

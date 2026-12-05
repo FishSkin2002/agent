@@ -8,6 +8,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..document import Passage
 from ..llm import JsonObject
+from ..observability import emit_agent_event
 from .arxiv import ArxivSearchError, Paper, lookup_arxiv_paper
 
 
@@ -83,6 +84,7 @@ def _download(identifier: str, format_name: str) -> bytes:
         headers={"User-Agent": "FishSkin2002-agent/1.0"},
     )
     try:
+        emit_agent_event("retrieval_request", service="arxiv_fulltext")
         with build_opener(_ArxivRedirect()).open(request, timeout=15) as response:
             content = response.read(MAX_DOWNLOAD + 1)
     except HTTPError as error:

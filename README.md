@@ -17,15 +17,18 @@ Google 检索可独立使用。启用 RAG 的通用知识库后，可以按需�
 ```text
 .
 ├── main.py                        # 终端对话入口
+├── eval_complit.py                # CompLit 评测入口，支持筛选和断点续跑
 ├── configs/                       # Agent 配置
 │   └── default.yaml               # 默认配置
 ├── requirements.txt               # Python 依赖清单
 ├── utils/                         # 智能体运行代码
 │   ├── agent.py                   # 工具调用与对话历史
+│   ├── complit.py                 # CompLit 数据加载、评测运行和评分统计
 │   ├── config.py                  # 配置与环境变量读取
 │   ├── context_compression.py     # 上下文超限时落盘并分批压缩
 │   ├── document.py                # 共用文档片段类型
 │   ├── llm.py                     # 模型接口与流式响应
+│   ├── observability.py           # Agent 评测事件采集接口
 │   ├── reasoning.py               # 思路摘要解析
 │   ├── terminal.py                # 终端对话渲染
 │   ├── tools/                     # 模型工具与共享工具
@@ -46,7 +49,8 @@ Google 检索可独立使用。启用 RAG 的通用知识库后，可以按需�
 │       └── import_knowledge.py    # 从 JSONL 导入通用资料
 ├── tools/                         # 仓库工具与测试
 ├── docs/                          # 项目文档
-└── .rag/                          # 默认 SQLite 知识库目录
+├── .rag/                          # 默认 SQLite 知识库目录
+└── .complit/                      # 默认 CompLit 结果目录
 ```
 
 ## 根目录脚本
@@ -76,4 +80,26 @@ python main.py --config local
 | --- | --- | --- |
 | `prompt` | 可选 | 单轮问题，回答后退出。例如 `python main.py "找几篇关于零样本稠密检索的论文"`。 |
 | `--config 名称` | 默认 `default` | 选择 `configs/` 下的配置。可填写名称（自动补 `.yaml`）或带 `.yaml`、`.yml` 后缀的文件名。 |
+| `-h`、`--help` | 可选 | 显示命令行帮助。 |
+
+### `eval_complit.py`
+
+用项目的论文检索 Agent 运行 CompLit 的单轮和多轮任务，保存逐样本结果及汇总统计。不带参数时显示帮助并退出。模型、工具、RAG 和上下文管理沿用选定的 YAML 配置。评测口径见 [CompLit 使用说明](docs/complit.md)。
+
+```bash
+python eval_complit.py --setting standard --limit 10
+python eval_complit.py --setting cumulative --domain cs --limit 10
+python eval_complit.py --setting all --config default
+```
+
+| 参数 | 填写 | 说明 |
+| --- | --- | --- |
+| `--setting 子集` | 必填 | `standard`、`implicit`、`cumulative`、`unmet` 或 `all`。 |
+| `--config 名称` | 默认 `default` | 选用 `configs/` 下的配置，支持名称或带 `.yaml`、`.yml` 后缀的文件名。 |
+| `--domain 学科` | 可选 | 筛选 `cs`、`econ`、`eess`、`math`、`physics`、`q-bio`、`q-fin` 或 `stat`。省略时评测全部学科。 |
+| `--limit 数量` | 可选 | 每个子集最多评测的样本数，须为正整数。省略时评测全部符合条件的样本。 |
+| `--seed 种子` | 默认 `0` | 固定各子集的随机抽样顺序。 |
+| `--revision 版本` | 默认 `main` | Hugging Face 数据集的分支、标签或提交 SHA。运行时记录实际使用的提交 SHA。 |
+| `--output-dir 目录` | 默认项目根目录下的 `.complit/` | 实验目录的上级路径。脚本根据实验配置创建子目录。 |
+| `--resume` | 默认关闭 | 使用相同参数和配置续跑，复用已记录的数据提交，重新运行未完成及执行失败的样本。 |
 | `-h`、`--help` | 可选 | 显示命令行帮助。 |

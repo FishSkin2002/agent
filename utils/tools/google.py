@@ -9,6 +9,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..config import ConfigError, RagConfig, read_env
 from ..llm import JsonObject
+from ..observability import emit_agent_event
 from .current_time import utc_now
 from .search import RETRYABLE_HTTP_STATUSES, SEARCH_RETRY_INSTRUCTION, SearchError
 
@@ -51,6 +52,7 @@ def _request_google(params: dict[str, str]) -> JsonObject:
     url = f"{SERPAPI_URL}?{urlencode({**params, 'api_key': api_key})}"
     request = Request(url, headers={"Accept": "application/json"})
     try:
+        emit_agent_event("retrieval_request", service="serpapi")
         with build_opener(_NoRedirect()).open(request, timeout=15) as response:
             raw = response.read(RESPONSE_LIMIT + 1)
         if len(raw) > RESPONSE_LIMIT:

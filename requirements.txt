@@ -2,3 +2,5 @@ rich>=14.1
 PyYAML>=6.0.2
 huggingface-hub==1.33.0  # hf 命令，用于下载本地模型权重
 pypdf>=5  # arXiv 没有可用 HTML 时提取 PDF 原文
+datasets>=4.8.4,<5  # CompLit 数据集
+filelock>=3.15  # CompLit 实验目录互斥写入

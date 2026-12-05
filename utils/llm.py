@@ -6,6 +6,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from .config import DEEPSEEK_MODEL, QWEN_INSTRUCT_MODELS, ConfigError, ModelConfig, read_env
+from .observability import emit_agent_event, http_error_kind, observing_agent, tool_content_digest
 from .rag.chunking import estimated_tokens
 from .reasoning import SUMMARY_INSTRUCTION, SummaryStream
 
@@ -43,12 +44,16 @@ def context_window(model: ModelConfig) -> int | None:
         return min(model.context_window or DEEPSEEK_CONTEXT_WINDOW, DEEPSEEK_CONTEXT_WINDOW)
 
     try:
+        emit_agent_event("http_request", service="model_metadata")
         with urlopen(f"{model.local_url}/models", timeout=2) as response:
             payload = json.load(response)
     except HTTPError as error:
         error.close()
+        emit_agent_event("service_error", service="model_metadata", kind=http_error_kind(error), http_status=error.code)
         return None
-    except (OSError, HTTPException, ValueError):
+    except (OSError, HTTPException, ValueError) as error:
+        emit_agent_event("service_error", service="model_metadata",
+                         kind="invalid_response" if isinstance(error, ValueError) else http_error_kind(error))
         return None
 
     models = payload.get("data") if isinstance(payload, dict) else None
@@ -85,17 +90,23 @@ def prompt_token_usage(
             headers={"Content-Type": "application/json"}, method="POST",
         )
         try:
+            emit_agent_event("http_request", service="tokenizer")
             with urlopen(request, timeout=2) as response:
                 result = json.load(response)
         except HTTPError as error:
             error.close()
-        except (OSError, HTTPException, ValueError):
-            pass
+            emit_agent_event("service_error", service="tokenizer", kind=http_error_kind(error), http_status=error.code)
+        except (OSError, HTTPException, ValueError) as error:
+            emit_agent_event("service_error", service="tokenizer",
+                             kind="invalid_response" if isinstance(error, ValueError) else http_error_kind(error))
         else:
             if isinstance(result, dict) and type(count := result.get("count")) is int and count > 0:
                 limit = result.get("max_model_len")
+                emit_agent_event("token_count", count=count, source="tokenizer")
                 return count, limit if type(limit) is int and limit > 0 else None
-    return estimated_tokens(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))), None
+    estimate = estimated_tokens(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    emit_agent_event("token_count", count=estimate, source="estimate")
+    return estimate, None
 
 
 def _load_api_key() -> str:
@@ -148,7 +159,8 @@ def stream_completion(
 
     payload: JsonObject = {"model": model.name, "messages": messages, "stream": True}
     output_limited_by_context = False
-    if include_usage:
+    observed = observing_agent()
+    if include_usage or observed:
         payload["stream_options"] = {"include_usage": True}
     if is_deepseek:
         payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
@@ -179,6 +191,13 @@ def stream_completion(
     context_error = f"{backend}报告输入超出上下文上限。可缩短对话或减少同一对话中读取的论文数量。"
 
     try:
+        if observed:
+            emitted_tools = [
+                {"id": item["tool_call_id"], "digest": tool_content_digest(item["content"])}
+                for item in messages if item["role"] == "tool"
+            ] if thinking else []
+            emit_agent_event("model_request", phase="agent" if thinking else "compression", tool_inputs=emitted_tools)
+        emit_agent_event("http_request", service="model_completion")
         with urlopen(request, timeout=60) as response:
             for line in response:
                 if not line.startswith(b"data:"):
@@ -206,9 +225,16 @@ def stream_completion(
                     if output_limited_by_context and choice.get("finish_reason") == "length":
                         choice = {**choice, "context_exhausted": True}
                     yield choice
-                if include_usage and isinstance(usage := chunk.get("usage"), dict):
-                    yield {"usage": usage}
+                if isinstance(usage := chunk.get("usage"), dict):
+                    if observed:
+                        emit_agent_event("model_usage", **{
+                            key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                            if type(usage.get(key)) is int and usage[key] >= 0
+                        })
+                    if include_usage:
+                        yield {"usage": usage}
     except HTTPError as error:
+        emit_agent_event("service_error", service="model_completion", kind=http_error_kind(error), http_status=error.code)
         try:
             payload = json.loads(error.read(8192)) if error.code in {400, 413, 422} else None
         except (OSError, HTTPException, ValueError):
@@ -223,11 +249,13 @@ def stream_completion(
             ) from error
         raise ModelError(f"{backend}请求失败（HTTP {error.code}）。") from error
     except (OSError, HTTPException) as error:
+        emit_agent_event("service_error", service="model_completion", kind=http_error_kind(error))
         message = f"连接{backend}失败，或连接在生成过程中中断。"
         if not is_deepseek:
             message += "请检查本地模型服务和 local_model_url。"
         raise ModelError(message) from error
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        emit_agent_event("service_error", service="model_completion", kind="invalid_response")
         raise ModelError(f"{backend}返回了无法解析的流式数据。") from error
 
     raise ModelError(f"{backend}的流式响应提前结束。")

@@ -1,6 +1,8 @@
 import argparse
+import csv
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -14,11 +16,12 @@ from filelock import FileLock, Timeout
 from utils.complit import (
     DATASET, DOMAINS, SETTINGS, DatasetVersionError, evaluate_sample, load_samples, resolve_revision, summarize,
 )
+from utils.complit_metrics import summarize_metrics
 from utils.config import PROJECT_ROOT, Config, ConfigError, load_config, read_env
 from utils.llm import JsonObject
 
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / ".complit"
 CREDENTIALS = ("DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY", "QDRANT_API_KEY", "SERPAPI_API_KEY", "HF_TOKEN")
 
@@ -41,6 +44,44 @@ def _write_json(path: Path, value: JsonObject) -> None:
     temporary.replace(path)
 
 
+def _csv_metrics(section: JsonObject, prefix: str = ""):
+    for key, value in section.items():
+        name = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            if "value" in value:
+                low, high = value.get("ci95") or (None, None)
+                yield name, value["value"], value.get("n"), value.get("numerator"), low, high
+            elif "p95" in value:
+                for stat in ("total", "mean", "median", "p95", "calls_observed"):
+                    if stat in value:
+                        yield f"{name}.{stat}", value[stat], value["n"], None, None, None
+            else:
+                yield from _csv_metrics(value, name)
+        else:
+            yield name, value, None, None, None, None
+
+
+def _write_csv(path: Path, summary: JsonObject, experiment_id: str) -> None:
+    temporary = path.with_suffix(".csv.tmp")
+    experiment = summary["experiment"]
+    identifier = (experiment_id, experiment["config_name"], experiment["config"]["model"]["name"],
+                  summary["dataset_revision"], experiment["seed"])
+    groups = summary["metrics"]
+    with temporary.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(("experiment_id", "config", "model", "dataset_revision", "seed", "group", "name",
+                         "metric", "value", "n", "numerator", "ci95_low", "ci95_high"))
+        for group, sections in (
+            ("overall", {"all": groups["overall"]}), ("setting", groups["by_setting"]), ("domain", groups["by_domain"]),
+        ):
+            for name, section in sections.items():
+                for metric, value, *denominator in _csv_metrics(section):
+                    writer.writerow((*identifier, group, name, metric, "N/A" if value is None else value, *denominator))
+        file.flush()
+        os.fsync(file.fileno())
+    temporary.replace(path)
+
+
 def _read_progress(file, ids: set[str]) -> dict[str, JsonObject]:
     latest = {}
     file.seek(0)
@@ -58,20 +99,28 @@ def _read_progress(file, ids: set[str]) -> dict[str, JsonObject]:
             previous = latest.get(row["id"])
             if row["id"] not in ids or row["attempt"] != (previous["attempt"] + 1 if previous else 1):
                 raise ValueError
+            # Keep only the data needed by the report while reading the potentially large evidence journal.
+            for key in ("events", "raw_final_answer", "prediction"):
+                row.pop(key, None)
+            for turn in row["turns"]:
+                row_hit, notes = turn["target_hit"], turn["retained_knowledge_count"]
+                turn.clear()
+                turn.update(target_hit=row_hit, retained_knowledge_count=notes)
+            row["retrieval"].pop("searches", None)
             latest[row["id"]] = row
         except (ValueError, TypeError, KeyError) as error:
             raise RunError("results.jsonl 中有损坏记录或样本与清单不符。") from error
 
 
 def _redact(value, pattern: re.Pattern | None):
-    if pattern is None:
-        return value
-    if isinstance(value, str):
+    if pattern is not None and isinstance(value, str):
         return pattern.sub("[REDACTED]", value)
     if isinstance(value, list):
         return [_redact(item, pattern) for item in value]
     if isinstance(value, dict):
         return {key: _redact(item, pattern) for key, item in value.items()}
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     return value
 
 
@@ -79,7 +128,7 @@ def run(args: argparse.Namespace, config: Config) -> Path:
     secrets = set()
     for name in CREDENTIALS:
         if secret := read_env(name):
-            secrets.update((secret, quote(secret, safe=""), quote_plus(secret)))
+            secrets.update((secret, quote(secret, safe=""), quote_plus(secret), json.dumps(secret, ensure_ascii=False)[1:-1]))
     redaction = re.compile("|".join(map(re.escape, sorted(secrets, key=len, reverse=True)))) if secrets else None
     identity = {
         "protocol_version": PROTOCOL_VERSION,
@@ -150,13 +199,12 @@ def _run_locked(
                 row = evaluate_sample(sample, config)
                 row["attempt"] = previous["attempt"] + 1 if previous else 1
                 row["recorded_at"] = _now()
-                for key in ("prediction", "predicted_arxiv_id", "raw_final_answer", "turns"):
+                for key in ("prediction", "predicted_arxiv_id", "raw_final_answer", "turns", "events", "context", "retrieval"):
                     row[key] = _redact(row[key], redaction)
                 line = json.dumps(row, ensure_ascii=True, allow_nan=False).encode("utf-8") + b"\n"
                 file.write(line)
                 file.flush()
                 os.fsync(file.fileno())
-                latest[sample.id] = row
                 print(f"[{index}/{len(samples)}] {sample.id}  {row['failure_type'] or 'correct'}", flush=True)
         finally:
             latest = _read_progress(file, set(ids))
@@ -164,9 +212,11 @@ def _run_locked(
             summary.update(
                 experiment=metadata, dataset_revision=revision, started_at=manifest["started_at"],
                 last_invocation_started_at=invocation_started, updated_at=_now(), selected_samples=len(samples),
-                samples_with_results=len(latest), complete=len(latest) == len(samples),
+                samples_with_results=len(latest), pending_samples=len(samples) - len(latest),
+                complete=len(latest) == len(samples), metrics=summarize_metrics(list(latest.values()), samples, args.seed),
             )
             _write_json(directory / "summary.json", summary)
+            _write_csv(directory / "metrics.csv", summary, directory.name)
 
 
 def _positive_int(value: str) -> int:
@@ -206,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as error:
         print(f"评测无法继续（{type(error).__name__}）。请检查数据版本、网络或输出目录。", file=sys.stderr)
         return 1
-    print(f"统计报告 {directory / 'summary.json'}")
+    print(f"统计报告 {directory / 'summary.json'}，指标表 {directory / 'metrics.csv'}")
     return 0
 
 

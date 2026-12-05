@@ -6,26 +6,18 @@ import random
 import re
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from statistics import mean
-from urllib.parse import urlsplit
 
-from .agent import SEARCH_RETRIES_EXHAUSTED, stream_turn
+from .agent import stream_turn
+from .complit_metrics import DOMAINS, SETTINGS, ExecutionTrace, failure_stage, normalize_arxiv
 from .config import Config
 from .context_compression import HistoryCompression
 from .llm import ContextLimitError, JsonObject, ModelError
 from .observability import observe_agent
-from .tools.arxiv import SEARCH_ARXIV
-from .tools.arxiv_fulltext import READ_ARXIV, parse_arxiv_id, version_info
-from .tools.google import SEARCH_GOOGLE
-from .tools.rag import SEARCH_KNOWLEDGE
 
 
 DATASET = "dayoon/CompLit"
-SETTINGS = ("standard", "implicit", "cumulative", "unmet")
-DOMAINS = ("cs", "econ", "eess", "math", "physics", "q-bio", "q-fin", "stat")
-SEARCH_TOOLS = {SEARCH_ARXIV, SEARCH_GOOGLE, SEARCH_KNOWLEDGE}
-RETRIEVAL_TOOLS = SEARCH_TOOLS | {READ_ARXIV}
 EXECUTION_FAILURES = {"tool_failure", "model_failure", "context_limit", "execution_error"}
 ANSWER_FIELDS = ("title", "arxiv_id", "rationale", "confidence")
 CONTRACT = (
@@ -73,29 +65,12 @@ _TOOL_FAILURE = re.compile(
 )
 _NO_MATCH_REASON = re.compile(
     r"\bno (?:matching|qualifying) (?:papers?|articles?|works?|stud(?:y|ies)|publications?)\b"
-    r"|\bno (?:papers?|articles?|works?|stud(?:y|ies)|publications?)\b[^.!?\n]{0,80}"
+    r"|\bno(?: [a-z][a-z-]*){0,3} (?:papers?|articles?|works?|stud(?:y|ies)|publications?)\b[^.!?\n]{0,80}"
     r"\b(?:satisf\w*|match\w*|meets?|met|qualif\w*)\b"
     r"|\bnone (?:of\b[^.]{0,90}\b(?:satisf\w*|match\w*|meets?|met)|(?:match|qualif|satisf)\w*)\b"
     r"|(?:没有|不存在|未(?:能)?找到)[^。\n]{0,80}(?:符合|满足)[^。\n]{0,80}(?:论文|研究|文献)",
     re.I,
 )
-
-
-def normalize_arxiv(value: object) -> str:
-    if not isinstance(value, str):
-        return ""
-    identifier = re.sub(r"^arxiv:\s*", "", value.strip().lower())
-    try:
-        if identifier.startswith(("https://", "http://")):
-            url = urlsplit(identifier)
-            folder, _, identifier = url.path.lstrip("/").partition("/")
-            if url.hostname not in {"arxiv.org", "www.arxiv.org", "export.arxiv.org"} or folder not in {
-                "abs", "pdf", "html",
-            }:
-                return ""
-        return version_info(parse_arxiv_id(identifier.removesuffix(".pdf")))[0]
-    except ValueError:
-        return ""
 
 
 def parse_answer(text: str) -> JsonObject | None:
@@ -180,122 +155,26 @@ def load_samples(
     return selected
 
 
-@dataclass
-class Observation:
-    target: str
-    calls: Counter = field(default_factory=Counter)
-    requests: Counter = field(default_factory=Counter)
-    retrieval_errors: Counter = field(default_factory=Counter)
-    compression: list[JsonObject] = field(default_factory=list)
-    search_retries: int = 0
-    network_retries: int = 0
-    retries_exhausted: int = 0
-    recalled: bool = False
-    overflows: int = 0
-    recovered: int = 0
-    recovery_pending: bool = False
-    retrying: bool = False
-    last_turn_errors: set[str] = field(default_factory=set)
-    turn_completed: bool = False
-    finish_reason: str | None = None
-
-    def _candidates(self, papers: list[JsonObject]) -> None:
-        self.recalled = self.recalled or bool(self.target) and any(
-            normalize_arxiv(paper.get(key)) == self.target
-            for paper in papers for key in ("arxiv_id", "paper_id", "url")
-        )
-
-    def record(self, event: str, data: JsonObject) -> None:
-        if event == "tool_call":
-            self.calls[data["name"]] += 1
-            self.retrying = False
-        elif event == "search_retry":
-            self.search_retries += 1
-            self.retrying = True
-        elif event == "retrieval_request":
-            self.requests[data["service"]] += 1
-            self.network_retries += self.retrying
-        elif event == "arxiv_candidates":
-            self._candidates(data["papers"])
-        elif event == "tool_result":
-            self.retrying = False
-            name, result = data["name"], data["result"]
-            if name in RETRIEVAL_TOOLS:
-                if result.get("error") or result.get("status") == "unavailable":
-                    self.retrieval_errors[name] += 1
-                    self.last_turn_errors.add(name)
-                    self.retries_exhausted += result.get("status") == SEARCH_RETRIES_EXHAUSTED
-                else:
-                    self.last_turn_errors.discard(name)
-                    if name in SEARCH_TOOLS:
-                        self._candidates(result.get("papers", result.get("results", [])))
-        elif event == "context_overflow" and not self.recovery_pending:
-            self.overflows += 1
-            self.recovery_pending = True
-        elif event == "model_request_completed" and self.recovery_pending:
-            self.recovered += 1
-            self.recovery_pending = False
-        elif event == "compression_started":
-            self.compression.append(data)
-        elif event == "compression_applied":
-            self.compression[-1].update(data)
-        elif event == "turn_completed":
-            self.turn_completed = True
-            self.finish_reason = data["finish_reason"]
-
-    def start_turn(self) -> None:
-        self.last_turn_errors.clear()
-        self.turn_completed = False
-        self.finish_reason = None
-        self.recovery_pending = False
-
-    def retrieval_stats(self, *, hit: bool) -> JsonObject:
-        return {
-            "tool_calls": dict(self.calls),
-            "logical_retrieval_calls": sum(self.calls[tool] for tool in RETRIEVAL_TOOLS),
-            "network_requests": sum(self.requests.values()),
-            "requests_by_service": dict(self.requests),
-            "network_retries": self.network_retries,
-            "search_retries": self.search_retries,
-            "retries_exhausted": self.retries_exhausted,
-            "retrieval_errors": dict(self.retrieval_errors),
-            "reference_recalled": self.recalled,
-            "final_reference_hit": hit,
-        }
-
-    def context_stats(self) -> JsonObject:
-        return {
-            "compression_triggered": bool(self.compression),
-            "compression_attempts": len(self.compression),
-            "compression_count": sum("tokens_after" in item for item in self.compression),
-            "history_compressions": sum(bool(item.get("history_reduced")) for item in self.compression),
-            "current_compressions": sum(bool(item.get("current_reduced")) for item in self.compression),
-            "tool_results_compressed": sum(item.get("tool_results_compressed", 0) for item in self.compression),
-            "compressions": self.compression,
-            "overflow_episodes": self.overflows,
-            "overflow_recovered": self.recovered,
-        }
-
-
 def score_answer(
-    sample: Sample, text: str, prediction: JsonObject | None, observed: Observation, failure: str | None,
+    sample: Sample, text: str, prediction: JsonObject | None, retrieval_failed: bool, failure: str | None,
 ) -> tuple[bool, bool, str | None, bool]:
     """Return accuracy, strict abstention, failure type and answer-format validity."""
     obj = prediction or {}
     identifier = normalize_arxiv(obj.get("arxiv_id"))
     valid = all(isinstance(obj.get(key), str) for key in ANSWER_FIELDS)
     valid = valid and obj["confidence"] in {"high", "medium", "low"}
+    valid_format = valid and (not sample.answerable or bool(identifier))
     if failure:
-        return False, False, failure, valid
+        return False, False, failure, valid_format
 
     named = valid and not _NO_TITLE.fullmatch(obj["title"].strip().strip("\"'").strip())
     rationale = (obj.get("rationale") or text) if valid else text
     if valid and sample.answerable and identifier == sample.arxiv_id:
         return True, False, None, True
-    if _TOOL_FAILURE.search(rationale) or (not named and observed.last_turn_errors):
-        return False, False, "tool_failure", valid
+    if _TOOL_FAILURE.search(rationale) or (not named and retrieval_failed):
+        return False, False, "tool_failure", valid_format
     if _REFUSAL.search(text) and not named:
-        return False, False, "model_refusal", valid
+        return False, False, "model_refusal", valid_format
     if not valid:
         return False, False, "invalid_answer", False
     if sample.answerable:
@@ -315,12 +194,31 @@ def score_answer(
     return True, strict, None, True
 
 
+_ARXIV_MENTION = re.compile(
+    r"(?:arxiv:\s*|https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf|html)/)"
+    r"((?:[a-z][a-z.-]*/\d{7}|\d{4}\.\d{4,5})(?:v[1-9]\d*)?)(?![\w/])",
+    re.I,
+)
+
+
+def _turn_target_hit(text: str, target: str, *, final_turn: bool) -> bool:
+    if answer := parse_answer(text):
+        identifier = normalize_arxiv(answer.get("arxiv_id"))
+        if final_turn or identifier:
+            return identifier == target
+    return not final_turn and any(normalize_arxiv(value) == target for value in _ARXIV_MENTION.findall(text))
+
+
 def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
     start = time.monotonic()
     history: list[JsonObject] = []
     notes: dict[str, JsonObject] = {}
     compression = HistoryCompression(config.context_management.compression)
-    observed = Observation(sample.arxiv_id)
+    events: list[JsonObject] = []
+
+    def record(event: str, details: JsonObject) -> None:
+        events.append({"event": event, "turn": index + 1, "elapsed": time.monotonic() - start, **details})
+
     turns = []
     final = ""
     failure = None
@@ -332,11 +230,12 @@ def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
         if index == len(sample.utterances) - 1:
             prompt += f"\n\n{CONTRACT}"
         history.append({"role": "user", "content": prompt})
-        observed.start_turn()
+        turn_offset = len(events)
+        notes_before = len(notes)
         visible: list[str] = []
         final = ""
         try:
-            with observe_agent(observed.record):
+            with observe_agent(record):
                 for event in stream_turn(
                     history, arxiv_enabled=config.arxiv_enabled, retrieval=config.retrieval, model=config.model,
                     current_time_enabled=config.current_time_enabled, rag=config.rag,
@@ -347,23 +246,33 @@ def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
                         visible.append(event)
             if history[-1]["role"] == "assistant":
                 final = history[-1]["content"]
-            if observed.finish_reason == "content_filter" and index == len(sample.utterances) - 1:
-                failure = "model_refusal"
-            elif observed.turn_completed and observed.finish_reason not in {"stop", "content_filter"}:
-                failure = "model_failure"
+            turn_end = next((event for event in reversed(events[turn_offset:]) if event["event"] == "turn_completed"), None)
+            if turn_end:
+                reason = turn_end["finish_reason"]
+                if reason == "content_filter" and index == len(sample.utterances) - 1:
+                    failure = "model_refusal"
+                elif reason not in {"stop", "content_filter"}:
+                    failure = "model_failure"
         except Exception as error:
             error_type = type(error).__name__
+            record("turn_error", {"error_type": error_type})
             if isinstance(error, ContextLimitError):
                 failure = "context_limit"
             elif isinstance(error, ModelError):
                 failure = "model_failure"
             else:
                 failure = "execution_error"
-        turns.append({"utterance": utterance, "user_input": prompt, "visible_answer": "".join(visible)})
+        turns.append({
+            "utterance": utterance, "user_input": prompt, "visible_answer": "".join(visible), "final_answer": final,
+            "target_hit": _turn_target_hit(final, sample.arxiv_id, final_turn=index == len(sample.utterances) - 1)
+            if sample.answerable else None,
+            "retained_knowledge_before": notes_before, "retained_knowledge_count": len(notes),
+        })
         if failure:
             break
     prediction = parse_answer(final)
-    correct, strict, failure, valid = score_answer(sample, final, prediction, observed, failure)
+    trace = ExecutionTrace(events)
+    correct, strict, failure, valid = score_answer(sample, final, prediction, trace.turn_failure(index + 1), failure)
     predicted_id = normalize_arxiv((prediction or {}).get("arxiv_id"))
     unmet_outcome = None
     if not sample.answerable:
@@ -376,7 +285,16 @@ def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
             )
         else:
             unmet_outcome = failure
-    return {
+    target = sample.arxiv_id if sample.answerable else ""
+    abstention = bool(prediction and isinstance(prediction.get("title"), str)
+                      and _NO_TITLE.fullmatch(prediction["title"].strip())
+                      and _NO_MATCH_REASON.search(final) and not predicted_id)
+    retrieval = trace.retrieval(target, predicted_id if valid else "")
+    retrieval["hyde_enabled"] = config.retrieval.hyde
+    retrieval["hyde_arxiv_statuses"] = [event["status"] for event in retrieval["reranks"] if event["method"] == "hyde"]
+    if not retrieval["hyde_arxiv_statuses"]:
+        retrieval["hyde_arxiv_statuses"] = ["not_run" if config.retrieval.hyde else "disabled"]
+    row = {
         "id": sample.id,
         "setting": sample.setting,
         "domain": sample.domain,
@@ -395,10 +313,19 @@ def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
         "failure_type": failure,
         "execution_failed": failure in EXECUTION_FAILURES,
         "error_type": error_type,
-        "retrieval": observed.retrieval_stats(hit=bool(predicted_id) and predicted_id == sample.arxiv_id),
-        "context": observed.context_stats(),
+        "answered_with_abstention": abstention,
+        "events": events,
+        "retrieval": retrieval,
+        "context": trace.context(),
+        "model": trace.model(),
+        "token_budget_checks": {
+            source: [item["count"] for item in events if item["event"] == "token_count" and item["source"] == source]
+            for source in ("tokenizer", "estimate")
+        },
         "elapsed_seconds": time.monotonic() - start,
     }
+    row["failure_stage"] = failure_stage(row)
+    return row
 
 
 def summarize(results: list[JsonObject]) -> JsonObject:

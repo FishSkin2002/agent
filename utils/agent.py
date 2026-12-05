@@ -11,7 +11,7 @@ from .context_compression import HistoryCompression, TurnContext, model_messages
 from .llm import (
     ContextLimitError, JsonObject, ModelError, context_window, merge_tool_call, prompt_token_usage, stream_completion,
 )
-from .observability import emit_agent_event
+from .observability import emit_agent_event, observing_agent
 from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, iter_arxiv_search
 from .tools.arxiv_fulltext import ARXIV_READ_TOOL, READ_ARXIV, read_arxiv_paper
 from .tools.current_time import CURRENT_TIME, CURRENT_TIME_TOOL, get_current_time
@@ -52,10 +52,13 @@ def _stream_search(function: JsonObject, options: RetrievalOptions) -> Generator
     except StopIteration as completed:
         return completed.value
     except json.JSONDecodeError:
+        emit_agent_event("tool_error", kind="invalid_arguments")
         return {"error": "检索参数不是有效的 JSON。"}
     except TypeError:
+        emit_agent_event("tool_error", kind="invalid_arguments")
         return {"error": "请按工具定义提供 query 和可选参数。"}
     except ValueError as error:
+        emit_agent_event("tool_error", kind="invalid_arguments")
         return {"error": str(error)}
 
 
@@ -71,7 +74,9 @@ def _run_search(function: JsonObject, handler: Callable) -> Generator[Activity, 
     for batch, delay in enumerate(SEARCH_RETRY_DELAYS):
         if delay:
             yield Activity("retry", f"{name} 连续搜索失败，等待 {delay // 60} 分钟后再试。")
+            waiting = time.monotonic()
             time.sleep(delay)
+            emit_agent_event("retry_wait", seconds=time.monotonic() - waiting, scheduled_seconds=delay)
         for attempt in range(SEARCH_ATTEMPTS_PER_BATCH):
             if batch or attempt:
                 emit_agent_event("search_retry")
@@ -79,6 +84,7 @@ def _run_search(function: JsonObject, handler: Callable) -> Generator[Activity, 
                 return (yield from run(function))
             except SearchError as error:
                 message = str(error)
+                emit_agent_event("search_error", kind=error.kind, retryable=error.retryable, http_status=error.http_status)
                 if not error.retryable:
                     return {"error": message}
 
@@ -128,8 +134,10 @@ def _run_tool(function: JsonObject, handler: Callable) -> Generator[Activity, No
     try:
         arguments = json.loads(function["arguments"])
     except json.JSONDecodeError:
+        emit_agent_event("tool_error", kind="invalid_arguments")
         return {"error": "工具参数不是有效的 JSON。"}
     if not isinstance(arguments, dict):
+        emit_agent_event("tool_error", kind="invalid_arguments")
         return {"error": "工具参数必须是 JSON 对象。"}
     name = function["name"]
     if name in {READ_ARXIV, READ_LOCAL_FILE}:
@@ -144,10 +152,13 @@ def _run_tool(function: JsonObject, handler: Callable) -> Generator[Activity, No
             raise TypeError("工具配置由程序提供。")
         return handler(**arguments)
     except TypeError:
+        emit_agent_event("tool_error", kind="invalid_arguments")
         return {"error": "请按工具定义提供参数。"}
     except ValueError as error:
+        emit_agent_event("tool_error", kind="invalid_arguments")
         return {"error": str(error)}
     except (sqlite3.Error, OSError):
+        emit_agent_event("tool_error", kind="storage_error")
         return {"error": "无法访问知识库，请检查配置和文件权限。"}
 
 
@@ -218,6 +229,8 @@ def stream_turn(
     scoped_tools = recall_tools | {RETAIN_KNOWLEDGE, RELEASE_KNOWLEDGE, FINISH_RESEARCH_TASK} if recall_tools else set()
     handlers = {tool["function"]["name"]: handler for tool, handler, _ in configured}
     remaining = {tool["function"]["name"]: limit for tool, _, limit in configured}
+    if observing_agent():
+        emit_agent_event("turn_started", tool_budgets=remaining.copy())
     tools = [tool for tool, _, _ in configured]
     has_text = False
     had_notes = manage_rag_knowledge and bool(knowledge.notes)
@@ -286,7 +299,7 @@ def stream_turn(
             ):
                 raise ContextLimitError("模型输出已占满上下文容量。")
         except ContextLimitError as error:
-            emit_agent_event("context_overflow")
+            emit_agent_event("context_overflow", phase="continuation" if parts else "model")
             # 已执行的工具调用在 turn 中，未完成的流式工具片段由下次请求重新生成。
             context.continuation += "".join(parts[resume_at:])
             resume_at = len(parts)
@@ -296,7 +309,9 @@ def stream_turn(
             del request
 
         if finish_reason in {"stop", "tool_calls"}:
-            emit_agent_event("model_request_completed")
+            emit_agent_event(
+                "model_request_completed", continued=bool(context.continuation) and len(parts) > resume_at,
+            )
 
         assistant: JsonObject = {"role": "assistant", "content": "".join(parts)}
         if reasoning_field and (reasoning_parts or tools):
@@ -331,8 +346,7 @@ def stream_turn(
             if name == RETAIN_KNOWLEDGE:
                 retain_calls.add(call["id"])
             executed = bool(remaining.get(name))
-            if executed:
-                emit_agent_event("tool_call", name=name)
+            emit_agent_event("tool_call", name=name, id=call["id"], arguments=function["arguments"], executed=executed)
             if name not in remaining:
                 result = {"error": "该工具未启用或不存在。"}
             elif remaining[name]:
@@ -341,14 +355,14 @@ def stream_turn(
                     result = yield from _run_search(function, handlers[name])
                     if result.get("status") == SEARCH_RETRIES_EXHAUSTED:
                         remaining[name] = 0
+                        emit_agent_event("tool_disabled", name=name)
                 else:
                     result = yield from _run_tool(function, handlers[name])
             elif name != SEARCH_ARXIV:
                 result = {"error": f"本轮已达到 {name} 调用次数上限。"}
             else:
                 result = {"error": "本轮已达到 arXiv 检索次数上限。"}
-            if executed:
-                emit_agent_event("tool_result", name=name, result=result)
+            emit_agent_event("tool_result", name=name, id=call["id"], result=result, executed=executed)
             if name in recall_tools:
                 knowledge.register_sources(result)
             if name == RELEASE_KNOWLEDGE and result.get("status") == "released":

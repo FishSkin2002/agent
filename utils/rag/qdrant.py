@@ -9,7 +9,7 @@ from uuid import NAMESPACE_URL, uuid5
 from ..config import ConfigError, RagConfig, read_env
 from ..document import Passage
 from ..llm import JsonObject
-from ..observability import emit_agent_event
+from ..observability import emit_agent_event, http_error_kind
 from ..tools.retrieval import EMBEDDING_DIMENSIONS, EMBEDDING_MODEL
 from .chunking import CHUNKER_VERSION
 
@@ -80,9 +80,12 @@ class QdrantFulltext:
             error.close()
             if allow_missing and error.code == 404:
                 return None
+            emit_agent_event("service_error", service="qdrant", kind=http_error_kind(error), http_status=error.code)
             hint = "请确认使用 Qdrant 1.20 或更新版本，并核对正文集合配置。" if error.code == 400 else ""
             raise QdrantError(f"Qdrant 请求失败（HTTP {error.code}）。{hint}") from None
         except (OSError, HTTPException, ValueError) as error:
+            emit_agent_event("service_error", service="qdrant",
+                             kind="invalid_response" if isinstance(error, ValueError) else http_error_kind(error))
             raise QdrantError("无法访问 Qdrant，请检查服务地址和运行状态。") from error
         if not isinstance(data, dict) or data.get("status") != "ok" or "result" not in data:
             raise QdrantError("Qdrant 返回了无效响应。")

@@ -1,3 +1,4 @@
+import csv
 import io
 import json
 import sys
@@ -16,10 +17,15 @@ from utils.complit import (
     DATASET, SETTINGS, DatasetVersionError, Sample, evaluate_sample, load_samples, normalize_arxiv, parse_answer,
     resolve_revision,
 )
-from utils.config import Config, ContextCompressionConfig, ContextManagementConfig
+from utils.complit_metrics import summarize_metrics
+from utils.config import Config, ContextCompressionConfig, ContextManagementConfig, RetrievalOptions
 from utils.llm import ContextLimitError, ModelError
-from utils.observability import emit_agent_event
+from utils.observability import emit_agent_event, tool_content_digest
 from utils.tools.arxiv import SEARCH_ARXIV
+from utils.tools.arxiv_fulltext import READ_ARXIV
+from utils.tools.google import SEARCH_GOOGLE
+from utils.tools.rag import SEARCH_KNOWLEDGE
+from utils.tools.task_knowledge import RELEASE_KNOWLEDGE, RETAIN_KNOWLEDGE
 
 
 SHA = "a" * 40
@@ -123,6 +129,7 @@ class ScoringTests(unittest.TestCase):
         for title, identifier, rationale, correct, strict, outcome in (
             ("", "", "No paper meets every requirement.", True, True, "no_match"),
             ("", "", "No paper met all requirements.", True, True, "no_match"),
+            ("", "", "No overlapping paper met all requirements.", True, True, "no_match"),
             ("None", "", "No paper meets every requirement.", True, False, "unconfirmed_abstention"),
             ("Reference", GOLD, "It does not meet the length requirement.", True, False, "unsuitable_paper"),
             ("Reference", GOLD, "This paper satisfies everything.", False, False, "unsuitable_paper"),
@@ -194,7 +201,7 @@ class AgentTests(unittest.TestCase):
         response = io.BytesIO(atom.encode())
         with (
             patch("utils.agent.stream_completion", side_effect=[arxiv_call(), choices(final)]),
-            patch("utils.tools.arxiv.urlopen", side_effect=[URLError("timeout"), response]) as http,
+            patch("utils.tools.arxiv.urlopen", side_effect=[URLError(TimeoutError()), response]) as http,
             patch("utils.tools.arxiv._next_request_at", 0),
             patch("utils.tools.arxiv.time.sleep"),
         ):
@@ -209,6 +216,10 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(observed["network_requests"], 2)
         self.assertEqual(observed["search_retries"], 1)
         self.assertEqual(observed["network_retries"], 1)
+        self.assertEqual(observed["retry_triggered_calls"], 1)
+        self.assertEqual(observed["retry_recovered_calls"], 1)
+        self.assertEqual(observed["errors_by_kind"], {"timeout": 1})
+        self.assertEqual(observed["non_retryable_errors"], 0)
         self.assertTrue(observed["reference_recalled"])
         self.assertFalse(observed["final_reference_hit"])
 
@@ -223,6 +234,10 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(row["retrieval"]["network_requests"], 9)
         self.assertEqual(row["retrieval"]["network_retries"], 8)
         self.assertEqual(row["retrieval"]["retries_exhausted"], 1)
+        self.assertEqual(row["retrieval"]["tool_disables"], 1)
+        self.assertEqual(row["retrieval"]["retry_recovered_calls"], 0)
+        self.assertEqual([event["scheduled_seconds"] for event in row["events"] if event["event"] == "retry_wait"],
+                         [60, 300])
         self.assertEqual(row["failure_type"], "tool_failure")
         self.assertFalse(row["correct"])
 
@@ -277,6 +292,237 @@ class AgentTests(unittest.TestCase):
         return {"papers": [{"title": title, "arxiv_id": GOLD}]}
 
 
+def sse(*choices, usage=None, error=None):
+    chunks = [{"choices": [choice]} for choice in choices]
+    if usage is not None:
+        chunks.append({"usage": usage})
+    if error is not None:
+        chunks.append({"error": error})
+    return io.BytesIO(b"".join(f"data: {json.dumps(chunk)}\n".encode() for chunk in chunks) + b"data: [DONE]\n")
+
+
+def tool_choice(name, call_id, arguments):
+    return {"delta": {"tool_calls": [{
+        "index": 0, "id": call_id, "function": {"name": name, "arguments": json.dumps(arguments)},
+    }]}, "finish_reason": "tool_calls"}
+
+
+def recorded_tool(name, result, *, call_id="tool-1", arguments=None):
+    emit_agent_event("tool_call", name=name, id=call_id, arguments=json.dumps(arguments or {}), executed=True)
+    if name in (SEARCH_ARXIV, SEARCH_GOOGLE):
+        emit_agent_event("search_query", source="arxiv" if name == SEARCH_ARXIV else "google",
+                         query=(arguments or {}).get("query", "sample"))
+    emit_agent_event("tool_result", name=name, id=call_id, result=result, executed=True)
+
+
+class MetricsTests(unittest.TestCase):
+    def test_rankings_use_same_hyde_pool_and_read_and_exposure_are_observed(self):
+        identifiers = [f"2401.{index:05d}" for index in range(20)]
+        identifiers[14] = GOLD
+        order = [0, 14, *range(1, 14), *range(15, 20)]
+        entries = "".join(f"<entry><id>https://arxiv.org/abs/{identifier}v1</id></entry>" for identifier in identifiers)
+        atom = io.BytesIO(f'<feed xmlns="http://www.w3.org/2005/Atom">{entries}</feed>'.encode())
+        usage = {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28}
+        search = tool_choice(SEARCH_ARXIV, "arxiv-1", {
+            "query": "base query", "max_results": 5, "preparation": {
+                "rewrite": ["rewritten expression"], "expand": [["expanded term"]], "hypothetical_abstract": "hypothesis",
+            },
+        })
+        read = tool_choice(READ_ARXIV, "read-1", {"arxiv_id": GOLD})
+        body = {"status": "ok", "paper": {"arxiv_id": GOLD}, "fulltext": [{"text": "The criterion is verified."}]}
+        completion = {"delta": {"content": answer(identifier="2401.99999")}, "finish_reason": "stop"}
+        config = Config(arxiv_enabled=True, arxiv_fulltext_enabled=True, retrieval=RetrievalOptions(True, True, True))
+
+        with (
+            patch("utils.llm.read_env", return_value="key"),
+            patch("utils.llm.urlopen", side_effect=[sse(search, usage=usage), sse(read, usage=usage),
+                                                    sse(completion, usage=usage)]) as model_http,
+            patch("utils.agent.read_arxiv_paper", return_value=body),
+            patch("utils.tools.arxiv.urlopen", return_value=atom),
+            patch("utils.tools.arxiv._next_request_at", 0),
+            patch("utils.tools.arxiv.rank_passages", return_value=order),
+        ):
+            row = evaluate_sample(SAMPLE, config)
+
+        stats = row["retrieval"]
+        rerank, = stats["reranks"]
+        self.assertEqual((rerank["pre_rank"], rerank["post_rank"], rerank["target_rank_improvement"]), (15, 2, 13))
+        self.assertEqual(rerank["pool_recall_at_20"], 1)
+        self.assertEqual(rerank["pre"]["mrr_at_10"], 0)
+        self.assertEqual(rerank["post"]["mrr_at_10"], 0.5)
+        self.assertAlmostEqual(rerank["change"]["ndcg_at_10"], 0.6309297536)
+        self.assertEqual(stats["rankings_by_source"]["arxiv"]["recall_at_3"], 1)
+        self.assertEqual(stats["searches"][0]["raw_candidate_counts"], [20])
+        self.assertEqual(stats["searches"][0]["retrieval_plans"][0]["expansion_terms"], [["expanded term"]])
+        self.assertIn("rewritten expression", stats["searches"][0]["queries"][0]["query"])
+        self.assertEqual(stats["unique_candidates"], 20)
+        self.assertTrue(stats["target_exposed"])
+        self.assertTrue(stats["target_read_after_recall"])
+        self.assertTrue(stats["unsupported_answer"])
+        self.assertEqual(row["failure_stage"], "selection_error")
+        self.assertEqual(stats["http_requests"], 4)
+        self.assertEqual(row["model"]["agent"]["total_tokens"], 84)
+        self.assertEqual(row["model"]["agent"]["calls"], model_http.call_count)
+
+    def test_failed_or_cut_off_reranks_are_not_given_fabricated_ranks(self):
+        def mock_agent(history, **kwargs):
+            emit_agent_event("tool_call", name=SEARCH_ARXIV)
+            emit_agent_event("search_candidates", source="arxiv", raw_count=2, candidates=[GOLD, "2401.00099"])
+            emit_agent_event("rerank", source="arxiv", method="hyde", status="failed", before=[GOLD, "2401.00099"])
+            emit_agent_event("tool_result", name=SEARCH_ARXIV, result={"papers": [{"arxiv_id": GOLD}]})
+            emit_agent_event("tool_call", name=SEARCH_ARXIV)
+            emit_agent_event("rerank", source="arxiv", method="hyde", status="applied",
+                             before=[GOLD, "2401.00099"], after=["2401.00099", GOLD], return_limit=1)
+            emit_agent_event("tool_result", name=SEARCH_ARXIV, result={"papers": [{"arxiv_id": "2401.00099"}]})
+            yield from mock_reply(answer(identifier="2401.00099"))(history)
+
+        with patch("utils.complit.stream_turn", mock_agent):
+            row = evaluate_sample(SAMPLE, Config(retrieval=RetrievalOptions(hyde=True)))
+        failed, applied = row["retrieval"]["reranks"]
+        self.assertIsNone(failed.get("after"))
+        self.assertIsNone(failed["post_rank"])
+        self.assertTrue(applied["dropped_from_returned"])
+        self.assertTrue(row["retrieval"]["reference_recalled"])
+        self.assertFalse(row["retrieval"]["target_exposed"])
+        self.assertEqual(row["failure_stage"], "unknown")  # The first result returned the target.
+
+    def test_linked_fulltext_lookup_is_read_evidence_without_inflating_discovery(self):
+        result = {"collection": "paper_fulltext", "status": "ok", "results": [
+            {"paper_id": "arxiv:" + GOLD, "text": "A verified passage."},
+        ]}
+
+        def agent(history, **kwargs):
+            recorded_tool(SEARCH_KNOWLEDGE, result, arguments={"collection": "paper_fulltext", "paper_ids": [GOLD]})
+            yield from mock_reply(answer())(history)
+
+        with patch("utils.complit.stream_turn", agent):
+            row = evaluate_sample(SAMPLE, Config())
+        stats = row["retrieval"]
+        self.assertEqual(stats["search_calls"], 0)
+        self.assertEqual(stats["paper_read_calls"], 1)
+        self.assertFalse(stats["reference_recalled"])
+        self.assertTrue(stats["target_read"])
+        self.assertFalse(stats["target_read_after_recall"])
+        self.assertFalse(stats["unsupported_answer"])
+
+    def test_google_quota_does_not_trigger_arxiv_style_retries(self):
+        lookup = tool_choice(SEARCH_GOOGLE, "search", {"query": "sample"})
+        final = {"delta": {"content": answer("", "", "The search service failed.")}, "finish_reason": "stop"}
+        with (
+            patch("utils.llm.read_env", return_value="key"),
+            patch("utils.tools.google.read_env", return_value="key"),
+            patch("utils.llm.urlopen", side_effect=[sse(lookup), sse(final)]),
+            patch("utils.tools.google.build_opener") as opener,
+        ):
+            response = io.BytesIO(b'{"error":"You have run out of searches"}')
+            opener.return_value.open.return_value = response
+            row = evaluate_sample(UNMET, Config(google_search_enabled=True))
+        self.assertEqual(row["retrieval"]["errors_by_kind"], {"quota": 1})
+        self.assertEqual(row["retrieval"]["non_retryable_errors"], 1)
+        self.assertEqual(row["retrieval"]["search_retries"], 0)
+        self.assertEqual(row["failure_stage"], "network_or_tool_failure")
+
+    def test_first_source_ranks_cross_turn_queries_and_knowledge(self):
+        sample = replace(SAMPLE, id="cumulative-1", setting="cumulative", utterances=("First", "Later"))
+        result = {"results": [
+            {"url": "https://other.example/paper"}, {"url": f"https://arxiv.org/pdf/{GOLD}v3.pdf"},
+        ]}
+        pending = {"error": "failed"}
+        exposed = {"id": "gs", "digest": tool_content_digest(json.dumps(result, ensure_ascii=False))}
+
+        def mock_agent(history, **kwargs):
+            notes = kwargs["retained_knowledge"]
+            recorded_tool(SEARCH_ARXIV, pending if not notes else {"papers": []}, arguments={"query": " Same  QUERY "})
+            if not notes:
+                recorded_tool(SEARCH_GOOGLE, result, call_id="gs", arguments={"query": "same query"})
+                emit_agent_event("model_request", phase="agent", tool_inputs=[exposed])
+                emit_agent_event("model_request_completed")
+                recorded_tool(RETAIN_KNOWLEDGE, {"status": "retained"}, call_id="retain")
+                notes["a"] = {"note": "evidence"}
+                yield from mock_reply(f"I found arXiv:{GOLD}v2")(history)
+            else:
+                recorded_tool(RELEASE_KNOWLEDGE, {"status": "released"}, call_id="release")
+                notes.clear()
+                yield from mock_reply(answer())(history)
+
+        with patch("utils.complit.stream_turn", mock_agent):
+            row = evaluate_sample(sample, Config())
+        stats = row["retrieval"]
+        self.assertEqual(stats["first_search_ranking"]["mrr_at_10"], 0)
+        self.assertEqual(stats["rankings_by_source"]["google"]["mrr_at_10"], 0.5)
+        self.assertEqual(stats["target_discovery_calls"], 2)
+        self.assertEqual(stats["cross_source_fallbacks"], 1)
+        self.assertEqual((stats["repeated_cross_turn_queries"], stats["issued_queries"]), (1, 3))
+        self.assertEqual((stats["knowledge_retains"], stats["knowledge_releases"]), (1, 1))
+        self.assertEqual([turn["retained_knowledge_count"] for turn in row["turns"]], [1, 0])
+        self.assertTrue(all(turn["target_hit"] for turn in row["turns"]))
+        self.assertTrue(stats["target_exposed"])
+        self.assertIsNone(row["model"]["agent"]["total_tokens"])
+
+    def test_continuation_compression_reports_actual_usage_in_separate_phase(self):
+        first = {"delta": {"content": "long introductory text. " * 50}}
+        final = {"delta": {"content": answer()}, "finish_reason": "stop"}
+        summary = {"delta": {"content": "Summary."}, "finish_reason": "stop"}
+        usage = {"prompt_tokens": 30, "completion_tokens": 2, "total_tokens": 32}
+
+        def tokens(messages, *args, **kwargs):
+            large = any(msg["role"] == "assistant" and msg["content"].startswith("long") for msg in messages)
+            return (120 if large else 30), 100
+
+        with (
+            patch("utils.llm.read_env", return_value="key"),
+            patch("utils.llm.urlopen", side_effect=[
+                sse(first, error={"code": "context_length_exceeded"}), sse(summary, usage=usage), sse(final, usage=usage),
+            ]),
+            patch("utils.context_compression.prompt_token_usage", side_effect=tokens),
+        ):
+            row = evaluate_sample(SAMPLE, Config())
+
+        self.assertTrue(row["correct"])
+        context = row["context"]
+        self.assertEqual(context["overflow_count"], 1)
+        self.assertEqual(context["continuation_recoveries"], 1)
+        compression, = context["compressions"]
+        self.assertEqual(compression["phase"], "continuation")
+        self.assertEqual(compression["compression_ratio"], 0.25)
+        self.assertEqual(compression["occupancy_before"], 1.2)
+        self.assertEqual(compression["occupancy_after"], 0.3)
+        self.assertGreaterEqual(compression["seconds"], 0)
+        self.assertEqual(row["model"]["agent"]["calls"], 2)
+        self.assertIsNone(row["model"]["agent"]["total_tokens"])
+        self.assertEqual(row["model"]["compression"]["total_tokens"], 32)
+
+    def test_group_reporting_uses_failures_pending_and_matched_pairs(self):
+        implicit = replace(SAMPLE, id="implicit-1", setting="implicit")
+        cumulative = replace(SAMPLE, id="cumulative-1", setting="cumulative")
+        pending = replace(SAMPLE, id="implicit-2", setting="implicit")
+        with patch("utils.complit.stream_turn", mock_reply(answer())):
+            correct = evaluate_sample(implicit, Config())
+        with patch("utils.complit.stream_turn", side_effect=ModelError("unavailable")):
+            failed = evaluate_sample(cumulative, Config())
+        with patch("utils.complit.stream_turn", mock_reply(answer("", "", "No paper met all requirements."))):
+            unmet = evaluate_sample(UNMET, Config())
+        with patch("utils.complit.stream_turn", mock_reply(answer(identifier="2401.10101"))):
+            standard = evaluate_sample(SAMPLE, Config())
+
+        summary = summarize_metrics([correct, failed, unmet, standard], [implicit, cumulative, UNMET, SAMPLE, pending], 5)
+        overall = summary["overall"]
+        self.assertEqual(overall["samples"], {"planned": 5, "completed": 4, "pending": 1})
+        self.assertEqual(overall["accuracy"]["value"], 0.5)
+        self.assertEqual(overall["macro_accuracy"]["value"], 0.5)
+        self.assertEqual(overall["execution_failure_rate"]["numerator"], 1)
+        self.assertEqual(overall["retrieval"]["first_search"]["recall_at_1"]["n"], 3)
+        self.assertEqual(overall["retrieval"]["first_search"]["recall_at_1"]["ci95"], [0, 0])
+        self.assertIsNone(overall["network"]["retry_recovery_rate"]["value"])
+        self.assertIsNone(overall["context"]["compression_tokens"]["mean"])
+        paired = overall["cumulative"]["paired_implicit_vs_cumulative"]
+        self.assertEqual(paired["accuracy_gap"]["value"], -1)
+        self.assertEqual(paired["accuracy_gap"]["ci95"], [-1, -1])
+        self.assertEqual(paired["correct_to_incorrect_rate"]["value"], 1)
+        self.assertTrue(summary["by_setting"]["unmet"]["strict_abstention_accuracy"]["value"])
+        self.assertIsNone(summary["by_setting"]["unmet"]["retrieval"]["candidate_recall"]["value"])
+
+
 class RunTests(unittest.TestCase):
     def test_no_arguments_prints_help_without_loading(self):
         with patch("eval_complit.load_config") as loader, redirect_stdout(io.StringIO()) as output:
@@ -296,7 +542,12 @@ class RunTests(unittest.TestCase):
         def evaluate(sample, config):
             if sample.id == implicit.id and first_pass:
                 raise KeyboardInterrupt
-            stream = temporary_failure if sample.id == failed.id and first_pass else mock_reply(answer(rationale=secret))
+            def successful(history, **kwargs):
+                recorded_tool(SEARCH_ARXIV, {"papers": [{"arxiv_id": GOLD, "abstract": secret}]},
+                              arguments={"query": secret})
+                yield from mock_reply(answer(rationale=secret))(history)
+
+            stream = temporary_failure if sample.id == failed.id and first_pass else successful
             with patch("utils.complit.stream_turn", stream):
                 return original_eval(sample, config)
 
@@ -318,7 +569,9 @@ class RunTests(unittest.TestCase):
             run_dir = next(Path(directory).iterdir())
             journal = run_dir / "results.jsonl"
             self.assertEqual(len(journal.read_text().splitlines()), 2)
-            self.assertFalse(json.loads((run_dir / "summary.json").read_text())["complete"])
+            partial = json.loads((run_dir / "summary.json").read_text())
+            self.assertFalse(partial["complete"])
+            self.assertEqual(partial["metrics"]["overall"]["samples"], {"planned": 3, "completed": 2, "pending": 1})
             with journal.open("ab") as file:
                 file.write(b'{"incomplete":')
             first_pass = False
@@ -335,6 +588,13 @@ class RunTests(unittest.TestCase):
             self.assertEqual(summary["overall"], {"count": 3, "correct": 3, "accuracy": 1})
             self.assertEqual(summary["by_domain"]["cs"]["accuracy"], 1)
             self.assertEqual(summary["execution_failure_rate"], 0)
+            with (run_dir / "metrics.csv").open(newline="") as file:
+                table = list(csv.DictReader(file))
+            overall = {row["metric"]: row for row in table if row["group"] == "overall"}
+            self.assertEqual(overall["accuracy"]["n"], "3")
+            self.assertEqual(overall["retrieval.first_by_source.arxiv.recall_at_1"]["value"], "1.0")
+            self.assertEqual(overall["network.retry_recovery_rate"]["value"], "N/A")
+            self.assertTrue(all(row["dataset_revision"] == SHA for row in table))
             args.resume = False
             with self.assertRaises(eval_complit.RunError):
                 eval_complit.run(args, config)

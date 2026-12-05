@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 
 from ..config import RetrievalOptions
 from ..llm import JsonObject
-from ..observability import emit_agent_event
+from ..observability import emit_agent_event, http_error_kind, observing_agent
 from .retrieval import EmbeddingError, build_search_plan, preparation_properties, rank_passages
 from .search import RETRYABLE_HTTP_STATUSES, SEARCH_RETRY_INSTRUCTION, SearchError
 
@@ -127,9 +127,14 @@ def _fetch_atom(request: Request) -> bytes:
             message = f"arXiv 请求失败（HTTP {error.code}）。"
             if error.code == 429:
                 message += "已达到服务调用限制。"
-            raise ArxivSearchError(message, retryable=error.code in RETRYABLE_HTTP_STATUSES) from error
+            raise ArxivSearchError(
+                message, retryable=error.code in RETRYABLE_HTTP_STATUSES,
+                kind=http_error_kind(error), http_status=error.code,
+            ) from error
         except (OSError, HTTPException) as error:
-            raise ArxivSearchError("连接 arXiv 失败或检索超时。", retryable=True) from error
+            raise ArxivSearchError(
+                "连接 arXiv 失败或检索超时。", retryable=True, kind=http_error_kind(error),
+            ) from error
 
 
 def _text(element: ElementTree.Element, path: str) -> str:
@@ -152,6 +157,7 @@ def _with_filters(query: str, filters: str) -> str:
 
 
 def _query_arxiv(query: str, count: int, sort_by: str) -> list[Paper]:
+    emit_agent_event("search_query", source="arxiv", query=query, limit=count, sort_by=sort_by)
     papers = _fetch_papers({
         "search_query": query,
         "start": 0,
@@ -159,7 +165,9 @@ def _query_arxiv(query: str, count: int, sort_by: str) -> list[Paper]:
         "sortBy": sort_by,
         "sortOrder": "descending",
     })
-    emit_agent_event("arxiv_candidates", papers=papers)
+    if observing_agent():
+        emit_agent_event("search_candidates", source="arxiv", candidates=[p["arxiv_id"] for p in papers],
+                         raw_count=len(papers))
     return papers
 
 
@@ -176,15 +184,15 @@ def _fetch_papers(params: dict[str, int | str], *, include_dates: bool = False) 
     try:
         feed = ElementTree.fromstring(_fetch_atom(request))
     except ElementTree.ParseError as error:
-        raise ArxivSearchError("arXiv 返回了无法解析的数据。") from error
+        raise ArxivSearchError("arXiv 返回了无法解析的数据。", kind="invalid_response") from error
     if feed.tag != f"{{{ATOM['atom']}}}feed":
-        raise ArxivSearchError("arXiv 返回了非 Atom 响应。")
+        raise ArxivSearchError("arXiv 返回了非 Atom 响应。", kind="invalid_response")
 
     papers = []
     for entry in feed.findall("atom:entry", ATOM):
         identifier = urlsplit(_text(entry, "atom:id"))
         if identifier.hostname != "arxiv.org" or not identifier.path.startswith("/abs/"):
-            raise ArxivSearchError("arXiv 返回检索错误，请检查查询语法。")
+            raise ArxivSearchError("arXiv 返回检索错误，请检查查询语法。", kind="invalid_response")
         arxiv_id = identifier.path.removeprefix("/abs/")
         paper = {
             "arxiv_id": arxiv_id,
@@ -245,12 +253,15 @@ def iter_arxiv_search(
     _validate_search(query, max_results, sort_by, filters)
     query, filters = query.strip(), filters.strip()
     if not (options.rewrite or options.expand or options.hyde):
+        emit_agent_event("search_plan", source="arxiv", base_query=query)
+        emit_agent_event("rerank", source="arxiv", method="hyde", status="disabled")
         papers = yield from _request_papers(_with_filters(query, filters), max_results, sort_by)
         return {"papers": papers}
 
     if preparation is not None and not isinstance(preparation, dict):
         raise ValueError("preparation 必须是 JSON 对象。")
     use_hyde = options.hyde and sort_by == "relevance"
+    emit_agent_event("rerank_setup", source="arxiv", method="hyde", enabled=options.hyde, applicable=use_hyde)
     plan = build_search_plan(
         query, preparation or {}, options, use_hyde=use_hyde,
     )
@@ -262,16 +273,28 @@ def iter_arxiv_search(
         steps.clear()
 
     notes = []
+    pre_rerank = [paper["arxiv_id"] for paper in papers] if use_hyde and observing_agent() else None
+    rerank_status = "disabled" if not options.hyde else "inapplicable"
+    if use_hyde:
+        rerank_status = "missing_hypothesis" if not plan.hypothetical_abstract else "insufficient_candidates"
     if plan.hypothetical_abstract and len(papers) > 1:
         passages = [f"{paper['title']}\n{paper['abstract']}" for paper in papers]
         try:
             order = rank_passages(plan.hypothetical_abstract, passages)
         except EmbeddingError as error:
+            rerank_status = "failed"
             notes.append(f"{error} 已按 arXiv 检索顺序返回。")
         else:
             papers = [papers[index] for index in order]
+            rerank_status = "applied"
             steps.append("hyde_rerank")
 
+    if observing_agent():
+        emit_agent_event(
+            "rerank", source="arxiv", method="hyde", status=rerank_status, before=pre_rerank,
+            after=[p["arxiv_id"] for p in papers] if rerank_status == "applied" else None,
+            return_limit=max_results,
+        )
     result: JsonObject = {"papers": papers[:max_results], "retrieval_steps": steps}
     if notes:
         result["notes"] = notes

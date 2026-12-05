@@ -9,6 +9,10 @@ SEARCH_RETRY_INSTRUCTION = (
 class SearchError(Exception):
     """记录搜索失败是否适合用原参数重试。"""
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(
+        self, message: str, *, retryable: bool = False, kind: str = "other", http_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.kind = kind
+        self.http_status = http_status

@@ -10,6 +10,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from ..config import ConfigError, RagConfig, read_env
 from ..llm import JsonObject
 from .current_time import utc_now
+from .search import RETRYABLE_HTTP_STATUSES, SEARCH_RETRY_INSTRUCTION, SearchError
 
 
 SEARCH_GOOGLE = "search_google"
@@ -18,7 +19,7 @@ RESPONSE_LIMIT = 2 * 1024 * 1024
 PERIODS = {"day": "d", "week": "w", "month": "m", "year": "y"}
 
 
-class GoogleSearchError(Exception):
+class GoogleSearchError(SearchError):
     """SerpApi is unconfigured or the search could not complete."""
 
 
@@ -57,9 +58,14 @@ def _request_google(params: dict[str, str]) -> JsonObject:
         payload = json.loads(raw)
     except HTTPError as error:
         error.close()
-        raise GoogleSearchError(f"SerpApi 请求失败（HTTP {error.code}）。") from None
-    except (HTTPException, OSError, ValueError):
-        raise GoogleSearchError("SerpApi 请求失败或返回了无效响应。") from None
+        message = f"SerpApi 请求失败（HTTP {error.code}）。"
+        if error.code == 429:
+            message += "已达到调用限制或账户搜索配额。"
+        raise GoogleSearchError(message, retryable=error.code in RETRYABLE_HTTP_STATUSES) from None
+    except (HTTPException, OSError):
+        raise GoogleSearchError("连接 SerpApi 失败或搜索超时。", retryable=True) from None
+    except ValueError:
+        raise GoogleSearchError("SerpApi 返回了无效响应。") from None
     if not isinstance(payload, dict) or payload.get("error"):
         raise GoogleSearchError("SerpApi 未完成搜索，请检查服务配置或配额。")
     return payload
@@ -176,6 +182,8 @@ def google_tool(options: RagConfig) -> tuple[JsonObject, Callable[..., JsonObjec
     description = (
         "在线查找通用知识、新闻或复核本地资料。只发送公开检索词。结果为 Google 搜索摘要，"
         "引用实际返回的链接，区分搜索摘要和原文。日期缺失时说明无法核实发布日期。"
+        "使用 SerpApi 的免费额度，可能因网络问题或调用限制失败。"
+        f"{SEARCH_RETRY_INSTRUCTION}"
     )
     properties: JsonObject = {
         "query": {"type": "string", "maxLength": 400},

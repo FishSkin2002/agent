@@ -10,6 +10,7 @@ from xml.etree import ElementTree
 
 from ..config import RetrievalOptions
 from ..llm import JsonObject
+from ..observability import emit_agent_event
 from .retrieval import EmbeddingError, build_search_plan, preparation_properties, rank_passages
 from .search import RETRYABLE_HTTP_STATUSES, SEARCH_RETRY_INSTRUCTION, SearchError
 
@@ -118,6 +119,7 @@ def _fetch_atom(request: Request) -> bytes:
             time.sleep(delay)
         _next_request_at = time.monotonic() + 3
         try:
+            emit_agent_event("retrieval_request", service="arxiv_metadata")
             with urlopen(request, timeout=20) as response:
                 return response.read()
         except HTTPError as error:
@@ -150,13 +152,15 @@ def _with_filters(query: str, filters: str) -> str:
 
 
 def _query_arxiv(query: str, count: int, sort_by: str) -> list[Paper]:
-    return _fetch_papers({
+    papers = _fetch_papers({
         "search_query": query,
         "start": 0,
         "max_results": count,
         "sortBy": sort_by,
         "sortOrder": "descending",
     })
+    emit_agent_event("arxiv_candidates", papers=papers)
+    return papers
 
 
 def lookup_arxiv_paper(arxiv_id: str) -> Paper | None:

@@ -10,6 +10,7 @@ from urllib.request import Request, urlopen
 
 from ..config import ConfigError, RetrievalOptions, read_env
 from ..llm import JsonObject
+from ..observability import emit_agent_event
 
 
 EMBEDDING_MODEL = "text-embedding-v4"
@@ -174,6 +175,7 @@ def _embed_batch(texts: list[str], url: str, api_key: str, *, timeout: float = 3
     )
     request.add_unredirected_header("Authorization", f"Bearer {api_key}")
     try:
+        emit_agent_event("retrieval_request", service="dashscope_embedding")
         with urlopen(request, timeout=timeout) as response:
             result = json.load(response)
     except HTTPError as error:
@@ -256,6 +258,7 @@ def rerank_passages(query: str, passages: list[str], limit: int, *, timeout: flo
     )
     request.add_unredirected_header("Authorization", f"Bearer {api_key}")
     try:
+        emit_agent_event("retrieval_request", service="dashscope_rerank")
         with urlopen(request, timeout=timeout) as response:
             result = json.load(response)
     except HTTPError as error:

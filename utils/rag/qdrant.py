@@ -9,6 +9,7 @@ from uuid import NAMESPACE_URL, uuid5
 from ..config import ConfigError, RagConfig, read_env
 from ..document import Passage
 from ..llm import JsonObject
+from ..observability import emit_agent_event
 from ..tools.retrieval import EMBEDDING_DIMENSIONS, EMBEDDING_MODEL
 from .chunking import CHUNKER_VERSION
 
@@ -72,6 +73,7 @@ class QdrantFulltext:
         if key:
             request.add_unredirected_header("api-key", key)
         try:
+            emit_agent_event("retrieval_request", service="qdrant")
             with urlopen(request, timeout=8) as response:
                 data = json.load(response)
         except HTTPError as error:

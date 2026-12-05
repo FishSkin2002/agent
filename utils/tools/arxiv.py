@@ -11,8 +11,9 @@ from xml.etree import ElementTree
 from ..config import RetrievalOptions
 from ..llm import JsonObject
 from ..observability import emit_agent_event, http_error_kind, observing_agent
+from ..retry import read_error_payload, retry_request, service_failure
 from .retrieval import EmbeddingError, build_search_plan, preparation_properties, rank_passages
-from .search import RETRYABLE_HTTP_STATUSES, SEARCH_RETRY_INSTRUCTION, SearchError
+from .search import SEARCH_RETRY_INSTRUCTION, SearchError
 
 
 API_URL = "https://export.arxiv.org/api/query"
@@ -123,13 +124,9 @@ def _fetch_atom(request: Request) -> bytes:
             with urlopen(request, timeout=20) as response:
                 return response.read()
         except HTTPError as error:
-            error.close()
-            message = f"arXiv 请求失败（HTTP {error.code}）。"
-            if error.code == 429:
-                message += "已达到服务调用限制。"
-            raise ArxivSearchError(
-                message, retryable=error.code in RETRYABLE_HTTP_STATUSES,
-                kind=http_error_kind(error), http_status=error.code,
+            raise service_failure(
+                f"arXiv 请求失败（HTTP {error.code}）。", read_error_payload(error),
+                status=error.code, error_type=ArxivSearchError,
             ) from error
         except (OSError, HTTPException) as error:
             raise ArxivSearchError(
@@ -172,7 +169,9 @@ def _query_arxiv(query: str, count: int, sort_by: str) -> list[Paper]:
 
 
 def lookup_arxiv_paper(arxiv_id: str) -> Paper | None:
-    papers = _fetch_papers({"id_list": arxiv_id, "max_results": 1}, include_dates=True)
+    papers = retry_request(
+        lambda: _fetch_papers({"id_list": arxiv_id, "max_results": 1}, include_dates=True), "arxiv_metadata",
+    )
     return papers[0] if papers else None
 
 

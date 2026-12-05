@@ -1,6 +1,5 @@
 import json
 import sqlite3
-import time
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from functools import partial
@@ -12,6 +11,7 @@ from .llm import (
     ContextLimitError, JsonObject, ModelError, context_window, merge_tool_call, prompt_token_usage, stream_completion,
 )
 from .observability import emit_agent_event, observing_agent
+from .retry import MAX_ATTEMPTS, RetrySchedule
 from .tools.arxiv import SEARCH_ARXIV, ArxivSearchError, arxiv_tool, iter_arxiv_search
 from .tools.arxiv_fulltext import ARXIV_READ_TOOL, READ_ARXIV, read_arxiv_paper
 from .tools.current_time import CURRENT_TIME, CURRENT_TIME_TOOL, get_current_time
@@ -27,9 +27,8 @@ from .tools.task_knowledge import (
 )
 
 
-MAX_SEARCHES_PER_TURN = 3
-SEARCH_ATTEMPTS_PER_BATCH = 3
-SEARCH_RETRY_DELAYS = (0, 60, 300)
+TOOL_CALLS_PER_TURN = 10
+RETRIED_TOOLS = frozenset({SEARCH_ARXIV, SEARCH_GOOGLE, SEARCH_KNOWLEDGE, READ_ARXIV})
 SEARCH_RETRIES_EXHAUSTED = "network_retries_exhausted"
 
 
@@ -62,7 +61,7 @@ def _stream_search(function: JsonObject, options: RetrievalOptions) -> Generator
         return {"error": str(error)}
 
 
-def _run_search(function: JsonObject, handler: Callable) -> Generator[Activity, None, JsonObject]:
+def _run_retrieval(function: JsonObject, handler: Callable) -> Generator[Activity, None, JsonObject]:
     name = function["name"]
     if name == SEARCH_ARXIV:
         yield Activity("tool", f"{name}（arXiv 论文检索）")
@@ -70,40 +69,37 @@ def _run_search(function: JsonObject, handler: Callable) -> Generator[Activity, 
     else:
         run = partial(_run_tool, handler=handler)
 
-    message = ""
-    for batch, delay in enumerate(SEARCH_RETRY_DELAYS):
-        if delay:
-            yield Activity("retry", f"{name} 连续搜索失败，等待 {delay // 60} 分钟后再试。")
-            waiting = time.monotonic()
-            time.sleep(delay)
-            emit_agent_event("retry_wait", seconds=time.monotonic() - waiting, scheduled_seconds=delay)
-        for attempt in range(SEARCH_ATTEMPTS_PER_BATCH):
-            if batch or attempt:
-                emit_agent_event("search_retry")
-            try:
-                return (yield from run(function))
-            except SearchError as error:
-                message = str(error)
-                emit_agent_event("search_error", kind=error.kind, retryable=error.retryable, http_status=error.http_status)
+    schedule = RetrySchedule(name, scope="tool")
+    while True:
+        schedule.start_attempt()
+        try:
+            return (yield from run(function))
+        except SearchError as error:
+            delay = schedule.after_failure(error)
+            if delay is None:
                 if not error.retryable:
-                    return {"error": message}
-
-    attempts = SEARCH_ATTEMPTS_PER_BATCH * len(SEARCH_RETRY_DELAYS)
-    return {"error": f"{message} 本轮网络重试已耗尽（共尝试 {attempts} 次）。", "status": SEARCH_RETRIES_EXHAUSTED}
+                    return {"error": str(error)}
+                return {
+                    "error": f"{error} 本轮重试已耗尽（共尝试 {MAX_ATTEMPTS} 次）。",
+                    "status": SEARCH_RETRIES_EXHAUSTED,
+                }
+            if delay:
+                yield Activity("retry", schedule.notice(delay))
+                schedule.wait(delay)
 
 
 def _configure_turn(
     config: Config, knowledge: TurnKnowledge, local_files: tuple[str, ...] = (),
-) -> tuple[list[tuple[JsonObject, Callable, int]], str, set[str]]:
+) -> tuple[list[tuple[JsonObject, Callable]], str, set[str]]:
     rag, retrieval = config.rag, config.retrieval
-    configured: list[tuple[JsonObject, Callable, int]] = []
+    configured: list[tuple[JsonObject, Callable]] = []
     instruction = ""
     recall_tools: set[str] = set()
     arxiv_passages = config.arxiv_fulltext_enabled and rag.enabled and rag.paper_fulltext
     if config.arxiv_enabled:
-        configured.append((arxiv_tool(retrieval), partial(_stream_search, options=retrieval), MAX_SEARCHES_PER_TURN))
+        configured.append((arxiv_tool(retrieval), partial(_stream_search, options=retrieval)))
     if rag.enabled and (rag.general or rag.paper_metadata or rag.paper_fulltext):
-        configured.append((knowledge_tool(rag, retrieval), partial(search_knowledge, options=rag, retrieval=retrieval), 3))
+        configured.append((knowledge_tool(rag, retrieval), partial(search_knowledge, options=rag, retrieval=retrieval)))
         instruction = knowledge_instruction(rag, arxiv_passages=arxiv_passages)
         if config.context_management.rag_knowledge:
             instruction += "\n\n" + TASK_KNOWLEDGE_INSTRUCTION
@@ -111,22 +107,22 @@ def _configure_turn(
             if arxiv_passages:
                 recall_tools.add(READ_ARXIV)
             configured.extend([
-                (RETAIN_KNOWLEDGE_TOOL, knowledge.retain_knowledge, 5),
-                (RELEASE_KNOWLEDGE_TOOL, knowledge.release_knowledge, 5),
-                (FINISH_RESEARCH_TASK_TOOL, knowledge.finish_research_task, 1),
+                (RETAIN_KNOWLEDGE_TOOL, knowledge.retain_knowledge),
+                (RELEASE_KNOWLEDGE_TOOL, knowledge.release_knowledge),
+                (FINISH_RESEARCH_TASK_TOOL, knowledge.finish_research_task),
             ])
     if config.google_search_enabled:
         tool, search = google_tool(rag)
-        configured.append((tool, search, 2))
+        configured.append((tool, search))
     if local_files:
         tool, read_file = local_file_tool(local_files, rag)
-        configured.append((tool, read_file, 2 * len(local_files)))
+        configured.append((tool, read_file))
     if arxiv_passages:
-        configured.append((ARXIV_PASSAGES_TOOL, partial(read_arxiv_passages, options=rag), 5))
+        configured.append((ARXIV_PASSAGES_TOOL, partial(read_arxiv_passages, options=rag)))
     elif config.arxiv_fulltext_enabled:
-        configured.append((ARXIV_READ_TOOL, read_arxiv_paper, 5))
+        configured.append((ARXIV_READ_TOOL, read_arxiv_paper))
     if config.current_time_enabled:
-        configured.append((CURRENT_TIME_TOOL, get_current_time, 1))
+        configured.append((CURRENT_TIME_TOOL, get_current_time))
     return configured, instruction, recall_tools
 
 
@@ -157,6 +153,18 @@ def _run_tool(function: JsonObject, handler: Callable) -> Generator[Activity, No
     except ValueError as error:
         emit_agent_event("tool_error", kind="invalid_arguments")
         return {"error": str(error)}
+    except sqlite3.OperationalError as error:
+        reading = name == SEARCH_KNOWLEDGE or (name == READ_ARXIV and arguments.get("save_to_kb") is not True)
+        code = getattr(error, "sqlite_errorcode", None)
+        # The low byte holds the primary result code for both primary and extended SQLite errors.
+        locked = ((code & 0xFF) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}) if code is not None else any(
+            text in str(error).casefold() for text in ("database is locked", "database table is locked",
+                                                       "database schema is locked", "database is busy")
+        )
+        if reading and locked:
+            raise SearchError("知识库暂时被锁定。", retryable=True, kind="resource_busy") from error
+        emit_agent_event("tool_error", kind="storage_error")
+        return {"error": "无法访问知识库，请检查配置和文件权限。"}
     except (sqlite3.Error, OSError):
         emit_agent_event("tool_error", kind="storage_error")
         return {"error": "无法访问知识库，请检查配置和文件权限。"}
@@ -171,7 +179,7 @@ def next_context_usage(
     configured, instruction, recall_tools = _configure_turn(config, knowledge)
     history = history_compression.project(messages)
     request = model_messages(history, len(history), instruction, knowledge.notes if recall_tools else {})
-    return prompt_token_usage(request, [tool for tool, _, _ in configured], config.model)
+    return prompt_token_usage(request, [tool for tool, _ in configured], config.model)
 
 
 def _prune_turn(turn: list[JsonObject], discarded_calls: set[str], *, clear_reasoning: bool) -> list[JsonObject]:
@@ -227,11 +235,12 @@ def stream_turn(
     configured, instruction, recall_tools = _configure_turn(config, knowledge, local_files)
     manage_rag_knowledge = bool(recall_tools)
     scoped_tools = recall_tools | {RETAIN_KNOWLEDGE, RELEASE_KNOWLEDGE, FINISH_RESEARCH_TASK} if recall_tools else set()
-    handlers = {tool["function"]["name"]: handler for tool, handler, _ in configured}
-    remaining = {tool["function"]["name"]: limit for tool, _, limit in configured}
+    handlers = {tool["function"]["name"]: handler for tool, handler in configured}
+    remaining = dict.fromkeys(handlers, TOOL_CALLS_PER_TURN)
+    disabled_tools: set[str] = set()
     if observing_agent():
         emit_agent_event("turn_started", tool_budgets=remaining.copy())
-    tools = [tool for tool, _, _ in configured]
+    tools = [tool for tool, _ in configured]
     has_text = False
     had_notes = manage_rag_knowledge and bool(knowledge.notes)
     scoped_calls: set[str] = set()
@@ -264,7 +273,7 @@ def stream_turn(
         overflow = None
         try:
             choices = stream_completion(
-                request, tools, tool_choice=tool_choice, model=model, include_usage=include_usage,
+                request, context.tools, tool_choice=tool_choice, model=model, include_usage=include_usage,
             )
             for choice in choices:
                 if "usage" in choice:
@@ -347,21 +356,24 @@ def stream_turn(
                 retain_calls.add(call["id"])
             executed = bool(remaining.get(name))
             emit_agent_event("tool_call", name=name, id=call["id"], arguments=function["arguments"], executed=executed)
-            if name not in remaining:
+            if name not in handlers:
                 result = {"error": "该工具未启用或不存在。"}
-            elif remaining[name]:
-                remaining[name] -= 1
-                if name in {SEARCH_ARXIV, SEARCH_GOOGLE}:
-                    result = yield from _run_search(function, handlers[name])
-                    if result.get("status") == SEARCH_RETRIES_EXHAUSTED:
-                        remaining[name] = 0
-                        emit_agent_event("tool_disabled", name=name)
-                else:
-                    result = yield from _run_tool(function, handlers[name])
-            elif name != SEARCH_ARXIV:
+            elif name in disabled_tools:
+                result = {"error": "该工具本轮的重试已耗尽，请使用其他可用来源。"}
+            elif not executed:
                 result = {"error": f"本轮已达到 {name} 调用次数上限。"}
             else:
-                result = {"error": "本轮已达到 arXiv 检索次数上限。"}
+                remaining[name] -= 1
+                if name in RETRIED_TOOLS:
+                    result = yield from _run_retrieval(function, handlers[name])
+                    if result.get("status") == SEARCH_RETRIES_EXHAUSTED:
+                        remaining[name] = 0
+                        disabled_tools.add(name)
+                        emit_agent_event("tool_disabled", name=name)
+                        context.tools = [tool for tool, _ in configured
+                                         if tool["function"]["name"] not in disabled_tools]
+                else:
+                    result = yield from _run_tool(function, handlers[name])
             emit_agent_event("tool_result", name=name, id=call["id"], result=result, executed=executed)
             if name in recall_tools:
                 knowledge.register_sources(result)

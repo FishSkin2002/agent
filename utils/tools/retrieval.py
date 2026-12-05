@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 from ..config import ConfigError, RetrievalOptions, read_env
 from ..llm import JsonObject
 from ..observability import emit_agent_event, http_error_kind, observing_agent
+from ..retry import RetryError, read_error_payload, retry_request, service_failure
 
 
 EMBEDDING_MODEL = "text-embedding-v4"
@@ -26,11 +27,11 @@ class SearchPlan:
     query_steps: tuple[str, ...] = ()
 
 
-class EmbeddingError(Exception):
+class EmbeddingError(RetryError):
     """嵌入模型不可用或推理失败。"""
 
 
-class RerankError(Exception):
+class RerankError(RetryError):
     """重排模型不可用或推理失败。"""
 
 
@@ -177,6 +178,34 @@ def _embedding_url(base_url: str) -> str:
     return f"{base_url}/embeddings"
 
 
+def _dashscope_response(
+    request: Request, timeout: float, service: str, label: str, error_type: type[RetryError],
+):
+    def fetch():
+        try:
+            emit_agent_event("retrieval_request", service=service)
+            with urlopen(request, timeout=timeout) as response:
+                result = json.load(response)
+        except HTTPError as error:
+            raise service_failure(
+                f"{label}请求失败（HTTP {error.code}）。", read_error_payload(error),
+                status=error.code, error_type=error_type,
+            ) from None
+        except (OSError, HTTPException, ValueError) as error:
+            invalid = isinstance(error, ValueError)
+            raise error_type(
+                f"{label}请求失败或响应无法解析。", retryable=not invalid,
+                kind="invalid_response" if invalid else http_error_kind(error),
+            ) from error
+        if isinstance(result, dict) and (result.get("error") or (
+            result.get("code") and "data" not in result and "output" not in result
+        )):
+            raise service_failure(f"{label}服务返回了错误。", result, error_type=error_type)
+        return result
+
+    return retry_request(fetch, service)
+
+
 def _embed_batch(texts: list[str], url: str, api_key: str, *, timeout: float = 30) -> list[list[float]]:
     payload = {"model": EMBEDDING_MODEL, "input": texts, "encoding_format": "float"}
     request = Request(
@@ -186,18 +215,7 @@ def _embed_batch(texts: list[str], url: str, api_key: str, *, timeout: float = 3
         method="POST",
     )
     request.add_unredirected_header("Authorization", f"Bearer {api_key}")
-    try:
-        emit_agent_event("retrieval_request", service="dashscope_embedding")
-        with urlopen(request, timeout=timeout) as response:
-            result = json.load(response)
-    except HTTPError as error:
-        error.close()
-        emit_agent_event("service_error", service="dashscope_embedding", kind=http_error_kind(error), http_status=error.code)
-        raise EmbeddingError(f"百炼嵌入请求失败（HTTP {error.code}）。") from error
-    except (OSError, HTTPException, ValueError) as error:
-        emit_agent_event("service_error", service="dashscope_embedding",
-                         kind="invalid_response" if isinstance(error, ValueError) else http_error_kind(error))
-        raise EmbeddingError("百炼嵌入请求失败或响应无法解析。") from error
+    result = _dashscope_response(request, timeout, "dashscope_embedding", "百炼嵌入", EmbeddingError)
 
     data = result.get("data") if isinstance(result, dict) else None
     if not isinstance(data, list) or len(data) != len(texts):
@@ -272,18 +290,7 @@ def rerank_passages(query: str, passages: list[str], limit: int, *, timeout: flo
         url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST",
     )
     request.add_unredirected_header("Authorization", f"Bearer {api_key}")
-    try:
-        emit_agent_event("retrieval_request", service="dashscope_rerank")
-        with urlopen(request, timeout=timeout) as response:
-            result = json.load(response)
-    except HTTPError as error:
-        error.close()
-        emit_agent_event("service_error", service="dashscope_rerank", kind=http_error_kind(error), http_status=error.code)
-        raise RerankError(f"百炼重排请求失败（HTTP {error.code}）。") from None
-    except (OSError, HTTPException, ValueError) as error:
-        emit_agent_event("service_error", service="dashscope_rerank",
-                         kind="invalid_response" if isinstance(error, ValueError) else http_error_kind(error))
-        raise RerankError("百炼重排请求失败或响应无法解析。") from error
+    result = _dashscope_response(request, timeout, "dashscope_rerank", "百炼重排", RerankError)
 
     output = result.get("output") if isinstance(result, dict) else None
     rows = output.get("results") if isinstance(output, dict) else None

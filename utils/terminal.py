@@ -10,6 +10,7 @@ from rich.segment import SegmentLines
 from rich.text import Text
 
 from .agent import Activity
+from .retry import retry_notices
 
 
 ARXIV_FIELD_LABELS = {
@@ -124,6 +125,11 @@ class _ReplyDisplay:
 
 def print_reply(chunks: Iterator[str | Activity]) -> str:
     console = Console()
+    with retry_notices(lambda message: console.print(Text(message, style="dim"))):
+        return _print_reply(chunks, console)
+
+
+def _print_reply(chunks: Iterator[str | Activity], console: Console) -> str:
     if not sys.stdout.isatty() or not console.is_interactive:
         return _print_text(chunks)
 

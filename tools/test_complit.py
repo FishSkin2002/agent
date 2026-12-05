@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import sqlite3
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -9,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 import eval_complit
 from utils.agent import Activity
@@ -18,11 +19,13 @@ from utils.complit import (
     resolve_revision,
 )
 from utils.complit_metrics import summarize_metrics
-from utils.config import Config, ContextCompressionConfig, ContextManagementConfig, RetrievalOptions
+from utils.config import Config, ContextCompressionConfig, ContextManagementConfig, RagConfig, RetrievalOptions
 from utils.llm import ContextLimitError, ModelError
 from utils.observability import emit_agent_event, tool_content_digest
+from utils.rag.qdrant import QdrantFulltext
 from utils.tools.arxiv import SEARCH_ARXIV
 from utils.tools.arxiv_fulltext import READ_ARXIV
+from utils.tools.current_time import CURRENT_TIME
 from utils.tools.google import SEARCH_GOOGLE
 from utils.tools.rag import SEARCH_KNOWLEDGE
 from utils.tools.task_knowledge import RELEASE_KNOWLEDGE, RETAIN_KNOWLEDGE
@@ -316,6 +319,120 @@ def recorded_tool(name, result, *, call_id="tool-1", arguments=None):
 
 
 class MetricsTests(unittest.TestCase):
+    def test_every_enabled_tool_has_ten_calls_per_turn(self):
+        wanted = dict.fromkeys((SEARCH_ARXIV, SEARCH_KNOWLEDGE, SEARCH_GOOGLE, READ_ARXIV, CURRENT_TIME), 10)
+        arguments = {
+            SEARCH_ARXIV: {"query": "test"},
+            SEARCH_KNOWLEDGE: {"collection": "paper_metadata", "query": "test"},
+            SEARCH_GOOGLE: {"query": "test"},
+            READ_ARXIV: {"arxiv_id": GOLD},
+            CURRENT_TIME: {},
+        }
+        calls = []
+        for name, count in wanted.items():
+            for _ in range(count + 1):
+                index = len(calls)
+                calls.append({
+                    "index": index, "id": f"call-{index}",
+                    "function": {"name": name, "arguments": json.dumps(arguments[name])},
+                })
+        first = iter([{"delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}])
+        config = Config(
+            arxiv_enabled=True, arxiv_fulltext_enabled=True, google_search_enabled=True, current_time_enabled=True,
+            rag=RagConfig(enabled=True, paper_fulltext=False),
+        )
+        with (
+            patch("utils.agent.stream_completion", side_effect=[first, choices(answer())]),
+            patch("utils.agent.iter_arxiv_search", side_effect=lambda **kwargs: AgentTests._search_result("evidence")) as arxiv,
+            patch("utils.agent.search_knowledge", return_value={"collection": "paper_metadata", "results": []}) as kb,
+            patch("utils.tools.google._request_google", return_value={"organic_results": []}) as google,
+            patch("utils.agent.read_arxiv_paper", return_value={"status": "ok", "paper": {"arxiv_id": GOLD},
+                                                             "fulltext": [{"text": "Text"}]}) as read,
+            patch("utils.agent.get_current_time", return_value={"time": "now"}) as current_time,
+        ):
+            row = evaluate_sample(SAMPLE, config)
+        self.assertTrue(row["correct"])
+        self.assertEqual([arxiv.call_count, kb.call_count, google.call_count, read.call_count, current_time.call_count],
+                         list(wanted.values()))
+        self.assertEqual(row["retrieval"]["tool_calls"], dict.fromkeys(wanted, 11))
+        rejected = [event["name"] for event in row["events"] if event["event"] == "tool_call" and not event["executed"]]
+        self.assertEqual(rejected, list(wanted))
+        budgets = next(event["tool_budgets"] for event in row["events"] if event["event"] == "turn_started")
+        self.assertTrue(set(wanted).issubset(budgets))
+        self.assertEqual(set(budgets.values()), {10})
+
+    def test_sqlite_lock_retries_the_same_knowledge_read(self):
+        args = {"collection": "paper_metadata", "query": "test"}
+        lookup = tool_choice(SEARCH_KNOWLEDGE, "kb", args)
+        returned = {"collection": "paper_metadata", "results": [{"paper_id": GOLD}]}
+        with (
+            patch("utils.agent.stream_completion", side_effect=[iter([lookup]), choices(answer())]),
+            patch("utils.agent.search_knowledge", side_effect=[sqlite3.OperationalError("database is locked")] * 3
+                  + [returned]) as search,
+            patch("utils.retry.time.sleep") as wait,
+        ):
+            row = evaluate_sample(SAMPLE, Config(rag=RagConfig(enabled=True)))
+        self.assertEqual(search.call_count, 4)
+        self.assertTrue(all(actual == search.call_args_list[0] for actual in search.call_args_list))
+        wait.assert_called_once_with(60)
+        self.assertEqual(row["retrieval"]["errors_by_kind"], {"resource_busy": 3})
+        self.assertEqual(row["retrieval"]["retry_recovered_calls"], 1)
+        self.assertTrue(row["correct"])
+
+    def test_qdrant_overload_retries_the_same_read_request(self):
+        overloads = [HTTPError("http://local", 503, "Busy", None, io.BytesIO(b'{}')) for _ in range(3)]
+        success = io.BytesIO(b'{"status":"ok","result":{"points":[{"payload":{"paper":1}}]}}')
+        with (
+            patch("utils.rag.qdrant.read_env", return_value=""),
+            patch("utils.rag.qdrant.urlopen", side_effect=[*overloads, success]) as http,
+            patch("utils.retry.time.sleep") as wait,
+        ):
+            hits = QdrantFulltext(RagConfig()).search({"must": []}, ["test"], [], 20)
+        self.assertEqual(hits, [{"paper": 1}])
+        self.assertEqual(http.call_count, 4)
+        wait.assert_called_once_with(60)
+        self.assertEqual(len({request.args[0].data for request in http.call_args_list}), 1)
+
+    def test_model_overload_retries_before_the_first_chunk_only(self):
+        failure = {"code": "ServiceUnavailable", "message": "Server busy"}
+        final = {"delta": {"content": answer()}, "finish_reason": "stop"}
+        with (
+            patch("utils.llm.read_env", return_value="key"),
+            patch("utils.llm.urlopen", side_effect=[sse(error=failure) for _ in range(3)] + [sse(final)]) as http,
+            patch("utils.retry.time.sleep") as wait,
+        ):
+            row = evaluate_sample(SAMPLE, Config())
+        self.assertTrue(row["correct"])
+        self.assertEqual(http.call_count, 4)
+        wait.assert_called_once_with(60)
+        self.assertEqual(row["retrieval"]["request_retries"], 3)
+        self.assertEqual(row["retrieval"]["errors_by_kind"], {"service_busy": 3})
+
+        with (
+            patch("utils.llm.read_env", return_value="key"),
+            patch("utils.llm.urlopen", return_value=sse({"delta": {"content": "Partial"}}, error=failure)) as http,
+            patch("utils.retry.time.sleep") as wait,
+        ):
+            row = evaluate_sample(SAMPLE, Config())
+        http.assert_called_once()
+        wait.assert_not_called()
+        self.assertEqual(row["failure_type"], "model_failure")
+        self.assertEqual(row["turns"][0]["visible_answer"], "Partial")
+
+    def test_an_arxiv_bad_request_is_returned_without_waiting(self):
+        bad_request = HTTPError("https://arxiv.org/api/query", 400, "Bad query", None, io.BytesIO(b'{}'))
+        with (
+            patch("utils.agent.stream_completion", side_effect=[arxiv_call(), choices(answer())]),
+            patch("utils.tools.arxiv.urlopen", side_effect=bad_request) as http,
+            patch("utils.tools.arxiv._next_request_at", 0),
+            patch("utils.retry.time.sleep") as wait,
+        ):
+            row = evaluate_sample(SAMPLE, Config(arxiv_enabled=True))
+        http.assert_called_once()
+        wait.assert_not_called()
+        self.assertEqual(row["retrieval"]["search_retries"], 0)
+        self.assertEqual(row["retrieval"]["non_retryable_errors"], 1)
+
     def test_rankings_use_same_hyde_pool_and_read_and_exposure_are_observed(self):
         identifiers = [f"2401.{index:05d}" for index in range(20)]
         identifiers[14] = GOLD
@@ -405,21 +522,29 @@ class MetricsTests(unittest.TestCase):
         self.assertFalse(stats["target_read_after_recall"])
         self.assertFalse(stats["unsupported_answer"])
 
-    def test_google_quota_does_not_trigger_arxiv_style_retries(self):
+    def test_google_quota_uses_the_fixed_retry_schedule_even_with_a_long_retry_after(self):
         lookup = tool_choice(SEARCH_GOOGLE, "search", {"query": "sample"})
         final = {"delta": {"content": answer("", "", "The search service failed.")}, "finish_reason": "stop"}
+        quota_errors = [
+            HTTPError("https://serpapi.com/search", 429, "Quota exhausted", {"Retry-After": "86400"},
+                      io.BytesIO(b'{"error":"Your account has run out of searches."}'))
+            for _ in range(9)
+        ]
         with (
             patch("utils.llm.read_env", return_value="key"),
             patch("utils.tools.google.read_env", return_value="key"),
             patch("utils.llm.urlopen", side_effect=[sse(lookup), sse(final)]),
             patch("utils.tools.google.build_opener") as opener,
+            patch("utils.retry.time.sleep") as wait,
         ):
-            response = io.BytesIO(b'{"error":"You have run out of searches"}')
-            opener.return_value.open.return_value = response
+            opener.return_value.open.side_effect = quota_errors
             row = evaluate_sample(UNMET, Config(google_search_enabled=True))
-        self.assertEqual(row["retrieval"]["errors_by_kind"], {"quota": 1})
-        self.assertEqual(row["retrieval"]["non_retryable_errors"], 1)
-        self.assertEqual(row["retrieval"]["search_retries"], 0)
+        self.assertEqual(opener.return_value.open.call_count, 9)
+        self.assertEqual(wait.call_args_list, [call(60), call(300)])
+        self.assertEqual(row["retrieval"]["errors_by_kind"], {"quota": 9})
+        self.assertEqual(row["retrieval"]["non_retryable_errors"], 0)
+        self.assertEqual(row["retrieval"]["search_retries"], 8)
+        self.assertEqual(row["retrieval"]["tool_disables"], 1)
         self.assertEqual(row["failure_stage"], "network_or_tool_failure")
 
     def test_first_source_ranks_cross_turn_queries_and_knowledge(self):

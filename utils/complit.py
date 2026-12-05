@@ -15,6 +15,7 @@ from .config import Config
 from .context_compression import HistoryCompression
 from .llm import ContextLimitError, JsonObject, ModelError
 from .observability import observe_agent
+from .retry import report_retry_wait
 
 
 DATASET = "dayoon/CompLit"
@@ -244,6 +245,8 @@ def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
                 ):
                     if isinstance(event, str):
                         visible.append(event)
+                    elif event.kind == "retry":
+                        report_retry_wait(event.text)
             if history[-1]["role"] == "assistant":
                 final = history[-1]["content"]
             turn_end = next((event for event in reversed(events[turn_offset:]) if event["event"] == "turn_completed"), None)

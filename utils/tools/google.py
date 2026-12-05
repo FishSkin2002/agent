@@ -10,8 +10,9 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from ..config import ConfigError, RagConfig, read_env
 from ..llm import JsonObject
 from ..observability import emit_agent_event, http_error_kind, observing_agent
+from ..retry import read_error_payload, service_failure
 from .current_time import utc_now
-from .search import RETRYABLE_HTTP_STATUSES, SEARCH_RETRY_INSTRUCTION, SearchError
+from .search import SEARCH_RETRY_INSTRUCTION, SearchError
 
 
 SEARCH_GOOGLE = "search_google"
@@ -60,12 +61,9 @@ def _request_google(params: dict[str, str]) -> JsonObject:
             raise GoogleSearchError("SerpApi 响应超过大小上限。", kind="invalid_response")
         payload = json.loads(raw)
     except HTTPError as error:
-        error.close()
-        message = f"SerpApi 请求失败（HTTP {error.code}）。"
-        if error.code == 429:
-            message += "已达到调用限制或账户搜索配额。"
-        raise GoogleSearchError(
-            message, retryable=error.code in RETRYABLE_HTTP_STATUSES, kind=http_error_kind(error), http_status=error.code,
+        raise service_failure(
+            f"SerpApi 请求失败（HTTP {error.code}）。", read_error_payload(error),
+            status=error.code, error_type=GoogleSearchError,
         ) from None
     except (HTTPException, OSError) as error:
         raise GoogleSearchError(
@@ -74,11 +72,9 @@ def _request_google(params: dict[str, str]) -> JsonObject:
     except ValueError:
         raise GoogleSearchError("SerpApi 返回了无效响应。", kind="invalid_response") from None
     if not isinstance(payload, dict) or payload.get("error"):
-        detail = str(payload.get("error", "")).casefold() if isinstance(payload, dict) else ""
-        kind = "quota" if any(s in detail for s in ("quota", "run out of searches", "search credits")) else (
-            "rate_limit" if "rate limit" in detail else "service_error"
+        raise service_failure(
+            "SerpApi 未完成搜索，请检查服务配置或配额。", payload, error_type=GoogleSearchError,
         )
-        raise GoogleSearchError("SerpApi 未完成搜索，请检查服务配置或配额。", kind=kind)
     return payload
 
 

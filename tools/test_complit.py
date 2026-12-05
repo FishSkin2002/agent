@@ -845,7 +845,7 @@ class RunTests(unittest.TestCase):
         original_eval = eval_complit.evaluate_sample
         temporary_failure = Mock(side_effect=ModelError("temporary connection failure"))
 
-        def evaluate(sample, config):
+        def evaluate(sample, config, **checkpoint):
             if sample.id == implicit.id and first_pass:
                 raise KeyboardInterrupt
             def successful(history, **kwargs):
@@ -855,7 +855,7 @@ class RunTests(unittest.TestCase):
 
             stream = temporary_failure if sample.id == failed.id and first_pass else successful
             with patch("utils.complit.stream_turn", stream):
-                return original_eval(sample, config)
+                return original_eval(sample, config, **checkpoint)
 
         first_pass = True
         with (

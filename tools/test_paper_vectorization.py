@@ -2,7 +2,7 @@ import hashlib
 import json
 import unittest
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,9 +13,11 @@ from urllib.error import HTTPError
 from filelock import FileLock
 
 from utils.agent import Activity, stream_turn
-from utils.config import RagConfig
+from utils.complit import Sample, evaluate_sample
+from utils.config import Config, RagConfig
 from utils.document import Passage
 from utils.llm import ModelError
+from utils.observability import observe_agent
 from utils.rag.chunking import CHUNKER_VERSION
 from utils.rag.knowledge import Document, open_knowledge, save_document
 from utils.rag.vectorization import VectorizationJob, VectorizationSession, resume_vectorization, schedule_vectorization
@@ -43,12 +45,11 @@ def reply(text="Answer"):
     return iter([{"delta": {"content": text}, "finish_reason": "stop"}])
 
 
-def tool_calls(*calls):
+def tool_call(name, arguments):
     return iter([{
-        "delta": {"tool_calls": [
-            {"index": index, "id": str(index), "function": {"name": name, "arguments": json.dumps(arguments)}}
-            for index, (name, arguments) in enumerate(calls)
-        ]},
+        "delta": {"tool_calls": [{
+            "index": 0, "id": name, "function": {"name": name, "arguments": json.dumps(arguments)},
+        }]},
         "finish_reason": "tool_calls",
     }])
 
@@ -232,7 +233,7 @@ class PaperVectorizationTests(unittest.TestCase):
         allow_completion = Event()
         indexing = VectorizationSession()
         messages = [{"role": "user", "content": "Save this paper and check the time."}]
-        calls = tool_calls((READ_ARXIV, {"arxiv_id": VERSION, "save_to_kb": True}), (CURRENT_TIME, {}))
+        save_call = tool_call(READ_ARXIV, {"arxiv_id": VERSION, "save_to_kb": True})
 
         def embed(texts, **kwargs):
             self.assertTrue(allow_completion.wait(2))
@@ -250,7 +251,7 @@ class PaperVectorizationTests(unittest.TestCase):
             paper_store(self.store, embed),
             patch("utils.rag.vectorization.SYNC_WAIT_SECONDS", 0.01),
             patch("utils.agent.get_current_time", side_effect=time_tool),
-            patch("utils.agent.stream_completion", side_effect=[calls, reply()]) as model,
+            patch("utils.agent.stream_completion", side_effect=[save_call, tool_call(CURRENT_TIME, {}), reply()]) as model,
         ):
             try:
                 activities = list(stream_turn(
@@ -268,25 +269,93 @@ class PaperVectorizationTests(unittest.TestCase):
         self.assertIn('"status": "indexed"', prompt)
         self.assertIn(original_results[0]["vectorization"]["job_id"], prompt)
         self.assertEqual(sum(isinstance(entry, Activity) and entry.kind == "background" for entry in activities), 1)
+        self.assertEqual(model.call_count, 3)
         self.assertEqual(indexing.completed(), {})
 
-    def test_failed_status_is_delivered_next_turn_and_survives_model_failure(self):
+    def test_turn_waits_for_all_jobs_and_only_publishes_the_follow_up_answer(self):
+        indexing = VectorizationSession()
+        jobs = [VectorizationJob(f"job-{i}", f"paper-{i}", Future()) for i in range(2)]
+        for job in jobs:
+            indexing.track(job)
+        messages = [{"role": "user", "content": "Save both papers."}]
+        events = []
+        with (
+            patch("utils.agent.stream_completion", side_effect=[reply("Draft"), reply("Final")]) as model,
+            observe_agent(lambda event, details: events.append(event)),
+            closing(stream_turn(messages, arxiv_enabled=False, indexing=indexing)) as turn,
+        ):
+            waiting = next(turn)
+            self.assertIsInstance(waiting, Activity)
+            self.assertIn("等待 2 个后台论文向量任务", waiting.text)
+            self.assertEqual(model.call_count, 1)
+            self.assertEqual(len(messages), 1)
+            self.assertNotIn("turn_completed", events)
+            for job in jobs:
+                job.future.set_result({**job.pending(), "status": "indexed"})
+            output = list(turn)
+
+        self.assertEqual([part for part in output if isinstance(part, str)], ["Final"])
+        self.assertEqual(events.count("turn_completed"), 1)
+        self.assertEqual(events.count("paper_vectorization_completed"), 2)
+        self.assertEqual(model.call_count, 2)
+        for job in jobs:
+            self.assertIn(job.id, str(model.call_args.args[0]))
+        self.assertEqual(messages[-1]["content"], "Final")
+        self.assertEqual(indexing.completed(), {})
+
+    def test_complit_scores_the_answer_after_indexing_finishes_during_a_draft(self):
+        future = Future()
+        job = VectorizationJob("paper-job", PAPER_ID, future)
+        target = VERSION.split("v")[0]
+        sample = Sample("standard-1", "standard", "cs", ("Find and save the matching paper.",), "Evidence", target)
+        draft = json.dumps({"title": "Wrong", "arxiv_id": "2401.12345", "rationale": "Draft", "confidence": "low"})
+        final = json.dumps({"title": "Evidence", "arxiv_id": target, "rationale": "Match", "confidence": "high"})
+
+        def save_paper(*args, indexing, **kwargs):
+            indexing.track(job)
+            return {"ingest_status": "pending", "vectorization": job.pending()}
+
+        def finish_indexing_during_draft():
+            yield {"delta": {"content": draft}}
+            future.set_result({**job.pending(), "status": "indexed"})
+            yield {"finish_reason": "stop"}
+
+        save_call = tool_call(READ_ARXIV, {"arxiv_id": VERSION, "save_to_kb": True})
+        with (
+            patch("utils.agent.read_arxiv_passages", side_effect=save_paper),
+            patch(
+                "utils.agent.stream_completion", side_effect=[save_call, finish_indexing_during_draft(), reply(final)],
+            ) as model,
+        ):
+            row = evaluate_sample(sample, Config(arxiv_enabled=False, rag=self.options, arxiv_fulltext_enabled=True))
+
+        self.assertEqual(model.call_count, 3)
+        request = model.call_args.args[0]
+        self.assertIn('"status": "indexed"', str(request))
+        self.assertIn('"ingest_status": "pending"', str(request))
+        self.assertNotIn(draft, str(request))
+        self.assertTrue(row["correct"])
+        self.assertEqual(row["raw_final_answer"], final)
+        self.assertEqual(row["turns"][0]["visible_answer"], final)
+
+    def test_failed_status_is_delivered_in_the_same_turn_and_survives_model_failure(self):
         future = Future()
         job = VectorizationJob("same-job", PAPER_ID, future)
         indexing = VectorizationSession()
         indexing.track(job)
         messages = [{"role": "user", "content": "First turn"}]
-        with patch("utils.agent.stream_completion", return_value=reply()) as model:
-            list(stream_turn(messages, arxiv_enabled=False, indexing=indexing))
-        self.assertNotIn("same-job", str(model.call_args.args[0]))
 
-        future.set_result({**job.pending(), "status": "failed", "error": "Provider unavailable"})
-        messages.append({"role": "user", "content": "Next turn"})
-        with patch("utils.agent.stream_completion", side_effect=ModelError("Connection lost")):
+        def finish_with_failure():
+            future.set_result({**job.pending(), "status": "failed", "error": "Provider unavailable"})
+            yield {"finish_reason": "stop"}
+
+        with patch("utils.agent.stream_completion", side_effect=[finish_with_failure(), ModelError("Connection lost")]) as model:
             with self.assertRaises(ModelError):
                 list(stream_turn(messages, arxiv_enabled=False, indexing=indexing))
+        self.assertNotIn("same-job", str(model.call_args_list[0].args[0]))
+        self.assertIn('"status": "failed"', str(model.call_args_list[1].args[0]))
         self.assertIn(job, indexing.completed())
-        self.assertEqual(messages[-1]["content"], "Next turn")
+        self.assertEqual(messages, [{"role": "user", "content": "First turn"}])
 
         with patch("utils.agent.stream_completion", return_value=reply()) as model:
             list(stream_turn(messages, arxiv_enabled=False, indexing=indexing))

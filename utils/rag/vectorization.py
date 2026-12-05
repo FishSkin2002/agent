@@ -52,7 +52,10 @@ class VectorizationSession:
     def completed(self) -> dict[VectorizationJob, JsonObject]:
         return {job: job.future.result() for job in self._pending if job.future.done()}
 
-    def acknowledge(self, completed: dict[VectorizationJob, JsonObject]) -> None:
+    def unreported(self, notified: set[VectorizationJob]) -> list[VectorizationJob]:
+        return [job for job in self._pending if job not in notified]
+
+    def acknowledge(self, completed: set[VectorizationJob]) -> None:
         for job in completed:
             self.forget(job)
 

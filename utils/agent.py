@@ -1,6 +1,7 @@
 import json
 import sqlite3
 from collections.abc import Callable, Generator, Iterator
+from concurrent.futures import wait
 from dataclasses import dataclass
 from functools import partial
 from typing import Literal
@@ -256,18 +257,19 @@ def stream_turn(
     parts = []
     resume_at = 0
     overflow = None
-    notified: dict[VectorizationJob, JsonObject] = {}
+    notified: set[VectorizationJob] = set()
 
     while True:
         for job, result in indexing.completed().items():
             if job in notified:
                 continue
-            notified[job] = result
+            notified.add(job)
             context.background.append(result)
             emit_agent_event("paper_vectorization_completed", result=result)
             state = "已完成" if result["status"] == "indexed" else "失败"
             yield Activity("background", f"{job.paper_id} 正文向量化{state}。")
 
+        awaiting_indexing = indexing.unreported(notified)
         can_call_tools = any(remaining.values())
         reasoning_parts = []
         reasoning_field = "reasoning_content" if model.name == DEEPSEEK_MODEL else None
@@ -305,11 +307,12 @@ def stream_turn(
                 if summary := delta.get("analysis_summary"):
                     yield Activity("summary", summary)
                 if text := delta.get("content"):
-                    if not parts and has_text:
+                    if not awaiting_indexing and not parts and has_text:
                         yield "\n\n"
                     parts.append(text)
-                    has_text = True
-                    yield text
+                    if not awaiting_indexing:
+                        has_text = True
+                        yield text
 
                 for fragment in delta.get("tool_calls") or ():
                     merge_tool_call(calls, fragment)
@@ -322,10 +325,13 @@ def stream_turn(
             ):
                 raise ContextLimitError("模型输出已占满上下文容量。")
         except ContextLimitError as error:
-            emit_agent_event("context_overflow", phase="continuation" if parts else "model")
+            emit_agent_event("context_overflow", phase="continuation" if parts and not awaiting_indexing else "model")
             # 已执行的工具调用在 turn 中，未完成的流式工具片段由下次请求重新生成。
-            context.continuation += "".join(parts[resume_at:])
-            resume_at = len(parts)
+            if awaiting_indexing:
+                parts.clear()
+            else:
+                context.continuation += "".join(parts[resume_at:])
+                resume_at = len(parts)
             overflow = ContextLimitError(str(error))
             continue
         finally:
@@ -336,10 +342,20 @@ def stream_turn(
                 "model_request_completed", continued=bool(context.continuation) and len(parts) > resume_at,
             )
 
+        finishing = not calls and finish_reason != "tool_calls"
+        if finishing and awaiting_indexing:
+            pending = [job.future for job in awaiting_indexing if not job.future.done()]
+            if pending:
+                yield Activity("background", f"等待 {len(pending)} 个后台论文向量任务，结果返回后继续回答。")
+                wait(pending)
+            # 工具历史保留。后台结果进入下一次模型请求后，再生成最终回答。
+            parts.clear()
+            continue
+
         assistant: JsonObject = {"role": "assistant", "content": "".join(parts)}
         if reasoning_field and (reasoning_parts or tools):
             assistant[reasoning_field] = "".join(reasoning_parts)
-        if not calls and finish_reason != "tool_calls":
+        if finishing:
             turn.append(assistant)
             cleaned = _prune_turn(turn, scoped_calls, clear_reasoning=had_notes or bool(scoped_calls))
             if context.background:
@@ -363,6 +379,11 @@ def stream_turn(
         if any(not call["id"] or not call["function"]["name"] for call in tool_calls):
             raise ModelError("模型返回的工具调用缺少标识或名称。")
 
+        if awaiting_indexing and assistant["content"]:
+            if has_text:
+                yield "\n\n"
+            yield assistant["content"]
+            has_text = True
         assistant["tool_calls"] = tool_calls
         turn.append(assistant)
         released = False

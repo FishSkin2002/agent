@@ -23,6 +23,8 @@ python eval_complit.py --setting all --config default
 
 每个样本用新的消息历史、`HistoryCompression` 实例和任务笔记调用 `stream_turn()`。单轮样本只把问题和输出说明发给模型。多轮样本按数据集顺序提交 `conversation.turns` 的 `utterance`，开头补充累积需求说明，最后一轮附上 JSON 输出格式。答案标签、综述和证据标注仅供本地评分，`cumulative` 的完整问题也留在数据端。逐轮记录包含 Agent 流式显示的文字，评分读取最后一轮提交的最终回答。[官方提示词](https://github.com/dayoon-ko/CompLit/blob/main/complit/prompts.py)
 
+如果模型尝试结束当轮时仍有论文向量任务的结果未提交给模型，评测会等待结果并在同一轮续答。续答后提交的答案才用于评分。多轮样本也会等本轮答完再提交下一条 `utterance`。
+
 用 `--config` 比较项目配置中的 `retrieval.rewrite`、`retrieval.expand`、`retrieval.hyde`、`rag.enabled`、`context_management.rag_knowledge` 与 `context_management.compression.enabled`。对比时保持模型、学科、数量、种子、数据提交和工具预算一致。每个已启用工具每轮均有 10 次调用额度。自动重试计入原逻辑调用，工具预算随每轮事件保存。RAG 沿用配置中的 SQLite 与 Qdrant 内容。比较配置时可给各次实验提供同一初始知识库快照。在线搜索结果和服务端模型响应会随时间变化。
 
 ## 评分和统计范围
@@ -83,7 +85,7 @@ Cumulative 的准确率可结合以上记录分析压缩和恢复。单凭最终
 | Non-retryable Error Count、Retry Waiting Time、Tool Disable Count | 统计重试机制判定不可重试的失败和本地工具校验或存储错误。可恢复的网络、限流、配额、服务忙和读锁故障均按三次尝试、等一分钟三次、等五分钟三次执行。等待使用实测秒数，调度的等待秒数另存。禁用以耗尽重试后实际禁用工具为准。 |
 | Cross-source Fallback Count、错误分类 | 检索失败后实际发出不同来源的下一次查询计一次切换。空结果、超时、连接错误、HTTP 错误、限流、明确报告的配额不足、参数错误和其他错误分别记录。状态码不足以辨别的配额原因保持未知。 |
 | Input / Output / Total Tokens、Agent / Compression Token Cost | 来自 API 的实际用量按正常 Agent 请求与摘要请求拆分。某字段缺失时，涉及该字段的任务总量为 N/A，并报告实际回传用量的请求数。预算预检使用分词或本地估算，作为独立分布记录，不计入 API Token 消耗。 |
-| Model Calls、各类耗时 | 模型调用计生成 HTTP 请求。端到端耗时含检索、压缩和退避等待，检索耗时含该逻辑调用内部的重试等待。等待和压缩时长也分别报告。 |
+| Model Calls、各类耗时 | 模型调用计生成 HTTP 请求，包含后台结果送达后的续答。端到端耗时含检索、压缩、退避等待和收尾时等待后台任务的时间。检索耗时含该逻辑调用内部的重试等待。重试等待和压缩时长也分别报告。 |
 
 ## 结果与续跑
 

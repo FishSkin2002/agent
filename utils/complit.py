@@ -6,6 +6,7 @@ import random
 import re
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from statistics import mean
 
@@ -110,6 +111,10 @@ class DatasetVersionError(ValueError):
     pass
 
 
+class CheckpointError(Exception):
+    pass
+
+
 def resolve_revision(revision: str) -> str:
     if re.fullmatch(r"[0-9a-f]{40}", revision):
         return revision
@@ -211,13 +216,36 @@ def _turn_target_hit(text: str, target: str, *, final_turn: bool) -> bool:
     return not final_turn and any(normalize_arxiv(value) == target for value in _ARXIV_MENTION.findall(text))
 
 
-def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
-    start = time.monotonic()
-    history: list[JsonObject] = []
-    notes: dict[str, JsonObject] = {}
-    compression = HistoryCompression(config.context_management.compression)
+def evaluate_sample(
+    sample: Sample, config: Config, *, checkpoint: JsonObject | None = None,
+    save_checkpoint: Callable[[JsonObject], None] | None = None,
+) -> JsonObject:
+    saved = checkpoint or {}
+    start = time.monotonic() - saved.get("elapsed_seconds", 0)
+    history: list[JsonObject] = saved.get("history", [])
+    notes: dict[str, JsonObject] = saved.get("notes", {})
+    compression = HistoryCompression(config.context_management.compression, summary=saved.get("history_summary", ""))
     indexing = VectorizationSession()
-    events: list[JsonObject] = []
+    events: list[JsonObject] = saved.get("events", [])
+    turns: list[JsonObject] = saved.get("turns", [])
+    resumed_turn: JsonObject | None = saved.get("turn")
+    failure = saved.get("failure")
+    error_type = saved.get("error_type")
+    final = turns[-1]["final_answer"] if turns else ""
+
+    if resumed_turn is not None:
+        # Keep the model's logical call and discard partial attempts from stopped workers.
+        pending = {job["run_id"] for job in resumed_turn["pending_retrievals"]}
+        events = [event for event in events if event["turn"] != len(turns) + 1
+                  or event.get("tool_run_id") not in pending or event["event"] == "tool_call"]
+
+    def save_progress(turn: JsonObject | None, *, visible: list[str] | None = None, turn_offset: int = 0) -> None:
+        if save_checkpoint is not None:
+            save_checkpoint({
+                "history": history, "notes": notes, "history_summary": compression.summary, "events": events,
+                "turns": turns, "turn": turn, "failure": failure, "error_type": error_type,
+                "elapsed_seconds": time.monotonic() - start, "visible": visible, "turn_offset": turn_offset,
+            })
 
     def record(event: str, details: JsonObject) -> None:
         observed_at = details.pop("observed_at", None)
@@ -226,21 +254,25 @@ def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
             "elapsed": (time.monotonic() if observed_at is None else observed_at) - start, **details,
         })
 
-    turns = []
-    final = ""
-    failure = None
-    error_type = None
-    for index, utterance in enumerate(sample.utterances):
+    for index in range(len(turns), len(sample.utterances)):
+        if failure:
+            break
+        utterance = sample.utterances[index]
         prompt = utterance
         if index == 0 and sample.setting == "cumulative":
             prompt = f"{MULTI_TURN_TASK}\n\n{utterance}"
         if index == len(sample.utterances) - 1:
             prompt += f"\n\n{CONTRACT}"
-        history.append({"role": "user", "content": prompt})
-        turn_offset = len(events)
+        if resumed_turn is None:
+            history.append({"role": "user", "content": prompt})
+        turn_offset = saved["turn_offset"] if resumed_turn is not None else len(events)
         notes_before = len(notes)
-        visible: list[str] = []
+        visible: list[str] = saved["visible"] if resumed_turn is not None else []
         final = ""
+
+        def save_turn(turn: JsonObject) -> None:
+            save_progress(turn, visible=visible, turn_offset=turn_offset)
+
         try:
             with observe_agent(record):
                 for event in stream_turn(
@@ -248,7 +280,8 @@ def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
                     current_time_enabled=config.current_time_enabled, rag=config.rag,
                     arxiv_fulltext_enabled=config.arxiv_fulltext_enabled, google_search_enabled=config.google_search_enabled,
                     context_management=config.context_management, retained_knowledge=notes, history_compression=compression,
-                    indexing=indexing,
+                    indexing=indexing, checkpoint=resumed_turn,
+                    save_checkpoint=save_turn if save_checkpoint is not None else None,
                 ):
                     if isinstance(event, str):
                         visible.append(event)
@@ -263,6 +296,8 @@ def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
                     failure = "model_refusal"
                 elif reason not in {"stop", "content_filter"}:
                     failure = "model_failure"
+        except CheckpointError:
+            raise
         except Exception as error:
             error_type = type(error).__name__
             record("turn_error", {"error_type": error_type})
@@ -278,11 +313,11 @@ def evaluate_sample(sample: Sample, config: Config) -> JsonObject:
             if sample.answerable else None,
             "retained_knowledge_before": notes_before, "retained_knowledge_count": len(notes),
         })
-        if failure:
-            break
+        resumed_turn = None
+        save_progress(None)
     prediction = parse_answer(final)
     trace = ExecutionTrace(events)
-    correct, strict, failure, valid = score_answer(sample, final, prediction, trace.turn_failure(index + 1), failure)
+    correct, strict, failure, valid = score_answer(sample, final, prediction, trace.turn_failure(len(turns)), failure)
     predicted_id = normalize_arxiv((prediction or {}).get("arxiv_id"))
     unmet_outcome = None
     if not sample.answerable:

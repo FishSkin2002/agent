@@ -14,17 +14,19 @@ from urllib.parse import quote, quote_plus
 from filelock import FileLock, Timeout
 
 from utils.complit import (
-    DATASET, DOMAINS, SETTINGS, DatasetVersionError, evaluate_sample, load_samples, resolve_revision, summarize,
+    DATASET, DOMAINS, SETTINGS, CheckpointError, DatasetVersionError, evaluate_sample, load_samples, resolve_revision,
+    summarize,
 )
 from utils.complit_metrics import summarize_metrics
 from utils.config import PROJECT_ROOT, Config, ConfigError, load_config, read_env
 from utils.llm import JsonObject
 from utils.rag.vectorization import resume_vectorization
 from utils.retry import retry_notices
+from utils.terminal import run_cli
 
 
 PROTOCOL_VERSION = 7
-INTERRUPTED_EXIT_CODE = 130
+CHECKPOINT_VERSION = 1
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / ".complit"
 CREDENTIALS = ("DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY", "QDRANT_API_KEY", "SERPAPI_API_KEY", "HF_TOKEN")
 
@@ -115,6 +117,28 @@ def _read_progress(file, ids: set[str]) -> dict[str, JsonObject]:
             raise RunError("results.jsonl 中有损坏记录或样本与清单不符。") from error
 
 
+def _read_checkpoint(path: Path, ids: set[str], latest: dict[str, JsonObject]) -> JsonObject | None:
+    if not path.exists():
+        return None
+    try:
+        checkpoint = json.loads(path.read_text(encoding="utf-8"))
+        sample_id = checkpoint["id"]
+        attempt = checkpoint["attempt"]
+        if (checkpoint["version"] != CHECKPOINT_VERSION or sample_id not in ids
+                or type(attempt) is not int or not isinstance(checkpoint["state"], dict)):
+            raise ValueError
+        previous = latest.get(sample_id)
+        recorded_attempt = previous["attempt"] if previous else 0
+        if 0 < attempt <= recorded_attempt:
+            # The last result was committed before its checkpoint could be removed.
+            return None
+        if attempt != recorded_attempt + 1 or (previous and not previous["execution_failed"]):
+            raise ValueError
+        return checkpoint
+    except (KeyError, TypeError, ValueError) as error:
+        raise RunError("checkpoint.json 中的续跑进度与实验记录不符。") from error
+
+
 def _redact(value, pattern: re.Pattern | None):
     if pattern is not None and isinstance(value, str):
         return pattern.sub("[REDACTED]", value)
@@ -164,6 +188,7 @@ def _run_locked(
 ) -> None:
     manifest_path = directory / "run.json"
     results_path = directory / "results.jsonl"
+    checkpoint_path = directory / "checkpoint.json"
     if manifest_path.exists():
         if not args.resume:
             raise RunError(f"实验已存在于 {directory}。请用 --resume 续跑，或选择新的 --output-dir。")
@@ -193,16 +218,36 @@ def _run_locked(
     resume_vectorization(config.rag)
     print(f"CompLit {revision[:12]}，共 {len(samples)} 个样本。结果目录 {directory}", flush=True)
     with results_path.open("a+b") as file:
-        latest = _read_progress(file, set(ids))
+        sample_ids = set(ids)
+        latest = _read_progress(file, sample_ids)
+        checkpoint = _read_checkpoint(checkpoint_path, sample_ids, latest)
+        ordered_samples = list(enumerate(samples, start=1))
+        if checkpoint is None:
+            checkpoint_path.unlink(missing_ok=True)
+        else:
+            # Finish the interrupted sample before retrying other failed samples.
+            ordered_samples.sort(key=lambda indexed: indexed[1].id != checkpoint["id"])
         invocation_started = _now()
         try:
-            for index, sample in enumerate(samples, start=1):
+            for index, sample in ordered_samples:
                 previous = latest.get(sample.id)
                 if previous and not previous["execution_failed"]:
                     continue
+                attempt = previous["attempt"] + 1 if previous else 1
+                state = checkpoint["state"] if checkpoint is not None and checkpoint["id"] == sample.id else None
+
+                def save_checkpoint(progress: JsonObject) -> None:
+                    try:
+                        _write_json(checkpoint_path, {
+                            "version": CHECKPOINT_VERSION, "id": sample.id, "attempt": attempt,
+                            "state": _redact(progress, redaction),
+                        })
+                    except (OSError, ValueError) as error:
+                        raise CheckpointError("无法保存样本的续跑进度。") from error
+
                 with retry_notices(lambda message: print(message, file=sys.stderr, flush=True)):
-                    row = evaluate_sample(sample, config)
-                row["attempt"] = previous["attempt"] + 1 if previous else 1
+                    row = evaluate_sample(sample, config, checkpoint=state, save_checkpoint=save_checkpoint)
+                row["attempt"] = attempt
                 row["recorded_at"] = _now()
                 for key in ("prediction", "predicted_arxiv_id", "raw_final_answer", "turns", "events", "context", "retrieval"):
                     row[key] = _redact(row[key], redaction)
@@ -210,9 +255,10 @@ def _run_locked(
                 file.write(line)
                 file.flush()
                 os.fsync(file.fileno())
+                checkpoint_path.unlink(missing_ok=True)
                 print(f"[{index}/{len(samples)}] {sample.id}  {row['failure_type'] or 'correct'}", flush=True)
         finally:
-            latest = _read_progress(file, set(ids))
+            latest = _read_progress(file, sample_ids)
             summary = summarize(list(latest.values()))
             summary.update(
                 experiment=metadata, dataset_revision=revision, started_at=manifest["started_at"],
@@ -240,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0, help="抽样种子（默认 0）")
     parser.add_argument("--revision", default="main", help="CompLit 的分支、标签或提交（默认 main）")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="实验目录的上级目录（默认 .complit/）")
-    parser.add_argument("--resume", action="store_true", help="沿用实验的数据提交，继续未完成或执行失败的样本")
+    parser.add_argument("--resume", action="store_true", help="恢复中断的工具调用，并继续未完成或执行失败的样本")
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
         parser.print_help()
@@ -250,9 +296,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         directory = run(args, load_config(args.config))
     except KeyboardInterrupt:
-        print("\n评测已中断，已写入的样本可用 --resume 继续。", file=sys.stderr, flush=True)
-        return INTERRUPTED_EXIT_CODE
-    except (ConfigError, DatasetVersionError, RunError) as error:
+        print("\n评测已中断，可用 --resume 继续未完成的样本。", file=sys.stderr, flush=True)
+        return 130
+    except (CheckpointError, ConfigError, DatasetVersionError, RunError) as error:
         print(error, file=sys.stderr)
         return 1
     except ImportError:
@@ -266,8 +312,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    exit_code = main()
-    if exit_code == INTERRUPTED_EXIT_CODE:
-        # The result files and experiment lock have been closed. Background retries can still be sleeping.
-        os._exit(exit_code)
-    raise SystemExit(exit_code)
+    run_cli(main)

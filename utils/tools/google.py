@@ -9,7 +9,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..config import ConfigError, RagConfig, read_env
 from ..llm import JsonObject
-from ..observability import emit_agent_event
+from ..observability import emit_agent_event, http_error_kind, observing_agent
 from .current_time import utc_now
 from .search import RETRYABLE_HTTP_STATUSES, SEARCH_RETRY_INSTRUCTION, SearchError
 
@@ -46,30 +46,39 @@ def _request_google(params: dict[str, str]) -> JsonObject:
     try:
         api_key = read_env("SERPAPI_API_KEY")
     except ConfigError as error:
-        raise GoogleSearchError(str(error)) from error
+        raise GoogleSearchError(str(error), kind="configuration_error") from error
     if not api_key:
-        raise GoogleSearchError("请在环境变量或项目根目录的 .env 中配置 SERPAPI_API_KEY。")
+        raise GoogleSearchError("请在环境变量或项目根目录的 .env 中配置 SERPAPI_API_KEY。", kind="configuration_error")
     url = f"{SERPAPI_URL}?{urlencode({**params, 'api_key': api_key})}"
     request = Request(url, headers={"Accept": "application/json"})
     try:
+        emit_agent_event("search_query", source="google", query=params["q"], parameters=params)
         emit_agent_event("retrieval_request", service="serpapi")
         with build_opener(_NoRedirect()).open(request, timeout=15) as response:
             raw = response.read(RESPONSE_LIMIT + 1)
         if len(raw) > RESPONSE_LIMIT:
-            raise GoogleSearchError("SerpApi 响应超过大小上限。")
+            raise GoogleSearchError("SerpApi 响应超过大小上限。", kind="invalid_response")
         payload = json.loads(raw)
     except HTTPError as error:
         error.close()
         message = f"SerpApi 请求失败（HTTP {error.code}）。"
         if error.code == 429:
             message += "已达到调用限制或账户搜索配额。"
-        raise GoogleSearchError(message, retryable=error.code in RETRYABLE_HTTP_STATUSES) from None
-    except (HTTPException, OSError):
-        raise GoogleSearchError("连接 SerpApi 失败或搜索超时。", retryable=True) from None
+        raise GoogleSearchError(
+            message, retryable=error.code in RETRYABLE_HTTP_STATUSES, kind=http_error_kind(error), http_status=error.code,
+        ) from None
+    except (HTTPException, OSError) as error:
+        raise GoogleSearchError(
+            "连接 SerpApi 失败或搜索超时。", retryable=True, kind=http_error_kind(error),
+        ) from None
     except ValueError:
-        raise GoogleSearchError("SerpApi 返回了无效响应。") from None
+        raise GoogleSearchError("SerpApi 返回了无效响应。", kind="invalid_response") from None
     if not isinstance(payload, dict) or payload.get("error"):
-        raise GoogleSearchError("SerpApi 未完成搜索，请检查服务配置或配额。")
+        detail = str(payload.get("error", "")).casefold() if isinstance(payload, dict) else ""
+        kind = "quota" if any(s in detail for s in ("quota", "run out of searches", "search credits")) else (
+            "rate_limit" if "rate limit" in detail else "service_error"
+        )
+        raise GoogleSearchError("SerpApi 未完成搜索，请检查服务配置或配额。", kind=kind)
     return payload
 
 
@@ -141,6 +150,7 @@ def search_google(
         raise ValueError("period 和指定日期范围请选择其一。")
 
     params = {"engine": "google", "q": query.strip(), "hl": "zh-cn"}
+    emit_agent_event("search_plan", source="google", base_query=params["q"])
     if news:
         params["tbm"] = "nws"
     if refresh or period != "any" or after or before:
@@ -157,7 +167,11 @@ def search_google(
     payload = _request_google(params)
     rows = payload.get("news_results" if news else "organic_results", [])
     if not isinstance(rows, list):
-        raise GoogleSearchError("SerpApi 返回了无效的搜索结果。")
+        raise GoogleSearchError("SerpApi 返回了无效的搜索结果。", kind="invalid_response")
+    if observing_agent():
+        links = [row.get("link") if isinstance(row, dict) else None for row in rows]
+        emit_agent_event("search_candidates", source="google", raw_count=len(rows),
+                         candidates=[link if isinstance(link, str) else None for link in links])
     results = []
     seen = set()
     for row in rows:

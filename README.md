@@ -23,7 +23,8 @@ Google 检索可独立使用。启用 RAG 的通用知识库后，可以按需�
 ├── requirements.txt               # Python 依赖清单
 ├── utils/                         # 智能体运行代码
 │   ├── agent.py                   # 工具调用与对话历史
-│   ├── complit.py                 # CompLit 数据加载、评测运行和评分统计
+│   ├── complit.py                 # CompLit 数据加载、样本执行和答案评分
+│   ├── complit_metrics.py         # CompLit 事件分析、指标汇总和置信区间
 │   ├── config.py                  # 配置与环境变量读取
 │   ├── context_compression.py     # 上下文超限时落盘并分批压缩
 │   ├── document.py                # 共用文档片段类型
@@ -84,7 +85,7 @@ python main.py --config local
 
 ### `eval_complit.py`
 
-用项目的论文检索 Agent 运行 CompLit 的单轮和多轮任务，保存逐样本结果及汇总统计。不带参数时显示帮助并退出。模型、工具、RAG 和上下文管理沿用选定的 YAML 配置。评测口径见 [CompLit 使用说明](docs/complit.md)。
+用项目的论文检索 Agent 运行 CompLit 的单轮和多轮任务，保存逐样本执行记录、汇总 JSON 和指标 CSV。不带参数时显示帮助并退出。模型、工具、RAG 和上下文管理沿用选定的 YAML 配置。指标及分母见 [CompLit 使用说明](docs/complit.md)。
 
 ```bash
 python eval_complit.py --setting standard --limit 10

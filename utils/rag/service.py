@@ -13,6 +13,7 @@ from urllib.parse import quote
 from ..config import RagConfig, RetrievalOptions
 from ..document import Passage
 from ..llm import JsonObject
+from ..observability import emit_agent_event, observing_agent
 from ..tools.arxiv import ArxivSearchError
 from ..tools.arxiv_fulltext import FulltextError, get_arxiv_fulltext, parse_arxiv_id, resolve_arxiv_paper, version_info
 from ..tools.current_time import utc_now
@@ -86,19 +87,37 @@ def _search_fulltext(
         hits = hits[offset:offset + limit]
     else:
         lexical, hypothetical, steps = fulltext_queries(query, preparation, retrieval)
+        embedding_inputs = [*lexical, hypothetical] if hypothetical else lexical
         notes = []
         vectors = []
+        hyde_stage = "disabled" if not retrieval.hyde else "missing_hypothesis" if not hypothetical else "unavailable_vectors"
         if store.has_vectors(scope):
             try:
-                vectors = embed_texts([*lexical, hypothetical] if hypothetical else lexical, timeout=8)
+                if hypothetical:
+                    emit_agent_event("embedding_query", source="rag:paper_fulltext", hypothetical_abstract=hypothetical)
+                vectors = embed_texts(embedding_inputs, timeout=8)
                 if any(len(vector) != EMBEDDING_DIMENSIONS for vector in vectors):
                     vectors = []
                     raise EmbeddingError(f"正文查询向量必须为 {EMBEDDING_DIMENSIONS} 维。")
             except EmbeddingError as error:
+                if hypothetical:
+                    hyde_stage = "fallback"
+                emit_agent_event("retrieval_degraded", source="rag:paper_fulltext", stage="embedding")
                 notes.append(f"{error} 已用关键词检索。")
         if vectors and hypothetical:
             steps.append("hyde_recall")
+            hyde_stage = "used"
+        emit_agent_event("hyde_recall", source="rag:paper_fulltext", status=hyde_stage)
+        for query_variant in lexical:
+            emit_agent_event("search_query", source="rag:paper_fulltext", query=query_variant, channel="lexical")
+        if vectors:
+            for query_variant in embedding_inputs:
+                emit_agent_event("search_query", source="rag:paper_fulltext", query=query_variant, channel="dense")
         hits = store.search(scope, lexical, vectors, max(20, 4 * limit))
+        pool = None
+        if observing_agent():
+            pool = [hit["paper"].get("series") or hit["paper"].get("url") for hit in hits]
+            emit_agent_event("search_candidates", source="rag:paper_fulltext", candidates=pool, raw_count=len(hits))
         if len(lexical) + len(vectors) > 1:
             steps.append("rrf")
         if len(hits) > 1:
@@ -106,9 +125,17 @@ def _search_fulltext(
             try:
                 order = rerank_passages(query, passages, limit)
             except RerankError as error:
+                emit_agent_event(
+                    "rerank", source="rag:paper_fulltext", method="passage_rerank", status="failed", before=pool,
+                )
                 notes.append(f"{error} 已沿用召回排名。")
             else:
                 hits = [hits[index] for index in order]
+                if pool is not None:
+                    emit_agent_event(
+                        "rerank", source="rag:paper_fulltext", method="passage_rerank", status="applied",
+                        before=pool, after=[pool[index] for index in order], return_limit=limit,
+                    )
                 steps.append("rerank")
         result["retrieval"] = "hybrid" if vectors else "bm25"
         result["retrieval_steps"] = steps
@@ -197,6 +224,8 @@ def search_knowledge(
             rows = paper_documents(db, record_ids or [], published_after, published_before, max_results)
             result["retrieval"] = "linked"
         else:
+            emit_agent_event("search_plan", source=f"rag:{collection}", base_query=query)
+            emit_agent_event("search_query", source=f"rag:{collection}", query=query)
             rows = search_documents(
                 db, kind, query, published_after, published_before, max_results, record_ids=record_ids,
             )
@@ -457,6 +486,8 @@ def read_arxiv_passages(
         state, ingested_at, ingest_notes = _ingest_paper(options, store, document, chunks, cached)
         notes.extend(ingest_notes)
     result = _read_result(document, chunks, query, state=state, notes=notes)
+    if not chunks:
+        emit_agent_event("paper_evidence_unavailable", identifier=document.series)
     if ingested_at:
         result["paper"]["ingested_at"] = ingested_at
     return result

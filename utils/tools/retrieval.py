@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 
 from ..config import ConfigError, RetrievalOptions, read_env
 from ..llm import JsonObject
-from ..observability import emit_agent_event
+from ..observability import emit_agent_event, http_error_kind, observing_agent
 
 
 EMBEDDING_MODEL = "text-embedding-v4"
@@ -79,6 +79,7 @@ def build_search_plan(
     """Build a Boolean search query from the arguments the model prepared."""
     abstract = _hypothetical_abstract(preparation) if use_hyde else ""
     if not _can_rewrite(query):
+        emit_agent_event("search_plan", source="arxiv", base_query=query, hypothetical_abstract=abstract or None)
         return SearchPlan(query, abstract)
 
     steps = []
@@ -95,6 +96,12 @@ def build_search_plan(
             steps.append("expand")
 
     search_query = " OR ".join(f"({variant})" for variant in variants) if len(variants) > 1 else variants[0]
+    if observing_agent():
+        emit_agent_event(
+            "search_plan", source="arxiv", base_query=query, rewrite_query=primary or None,
+            expansion_terms=[_clean_terms(terms) for terms in alternatives[:3]] if isinstance(alternatives, list) else [],
+            hypothetical_abstract=abstract or None,
+        )
     return SearchPlan(search_query, abstract, tuple(steps))
 
 
@@ -108,6 +115,7 @@ def fulltext_queries(
         if rewrite and rewrite.casefold() != query.casefold():
             variants.append(rewrite)
             steps.append("rewrite")
+    expansion_start = len(variants)
     expansions = preparation.get("expand")
     if options.expand and isinstance(expansions, list):
         base_count = len(variants)
@@ -119,6 +127,10 @@ def fulltext_queries(
                 seen.add(expansion.casefold())
         if len(variants) > base_count:
             steps.append("expand")
+    emit_agent_event(
+        "search_plan", source="rag:paper_fulltext", base_query=query,
+        rewrite_query=variants[1] if expansion_start > 1 else None, expansion_terms=variants[expansion_start:],
+    )
     return variants, _hypothetical_abstract(preparation) if options.hyde else "", steps
 
 
@@ -180,8 +192,11 @@ def _embed_batch(texts: list[str], url: str, api_key: str, *, timeout: float = 3
             result = json.load(response)
     except HTTPError as error:
         error.close()
+        emit_agent_event("service_error", service="dashscope_embedding", kind=http_error_kind(error), http_status=error.code)
         raise EmbeddingError(f"百炼嵌入请求失败（HTTP {error.code}）。") from error
     except (OSError, HTTPException, ValueError) as error:
+        emit_agent_event("service_error", service="dashscope_embedding",
+                         kind="invalid_response" if isinstance(error, ValueError) else http_error_kind(error))
         raise EmbeddingError("百炼嵌入请求失败或响应无法解析。") from error
 
     data = result.get("data") if isinstance(result, dict) else None
@@ -263,8 +278,11 @@ def rerank_passages(query: str, passages: list[str], limit: int, *, timeout: flo
             result = json.load(response)
     except HTTPError as error:
         error.close()
+        emit_agent_event("service_error", service="dashscope_rerank", kind=http_error_kind(error), http_status=error.code)
         raise RerankError(f"百炼重排请求失败（HTTP {error.code}）。") from None
     except (OSError, HTTPException, ValueError) as error:
+        emit_agent_event("service_error", service="dashscope_rerank",
+                         kind="invalid_response" if isinstance(error, ValueError) else http_error_kind(error))
         raise RerankError("百炼重排请求失败或响应无法解析。") from error
 
     output = result.get("output") if isinstance(result, dict) else None

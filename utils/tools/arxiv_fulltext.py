@@ -8,7 +8,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..document import Passage
 from ..llm import JsonObject
-from ..observability import emit_agent_event
+from ..observability import emit_agent_event, http_error_kind
 from .arxiv import ArxivSearchError, Paper, lookup_arxiv_paper
 
 
@@ -89,8 +89,10 @@ def _download(identifier: str, format_name: str) -> bytes:
             content = response.read(MAX_DOWNLOAD + 1)
     except HTTPError as error:
         error.close()
+        emit_agent_event("service_error", service="arxiv_fulltext", kind=http_error_kind(error), http_status=error.code)
         raise FulltextError(f"arXiv {format_name.upper()} 请求失败（HTTP {error.code}）。") from None
     except (OSError, HTTPException) as error:
+        emit_agent_event("service_error", service="arxiv_fulltext", kind=http_error_kind(error))
         raise FulltextError(f"arXiv {format_name.upper()} 请求失败。") from error
     if not content or len(content) > MAX_DOWNLOAD:
         raise FulltextError("arXiv 原文为空或超过下载大小上限。")
@@ -299,6 +301,10 @@ def read_arxiv_paper(arxiv_id: str) -> JsonObject:
         paper = resolve_arxiv_paper(identifier)
         url, passages = get_arxiv_fulltext(paper["arxiv_id"])
     except (ArxivSearchError, FulltextError, ValueError) as error:
+        if isinstance(error, ArxivSearchError):
+            emit_agent_event("service_error", service="arxiv_metadata", kind=error.kind, http_status=error.http_status)
+        elif isinstance(error, FulltextError):
+            emit_agent_event("paper_evidence_unavailable", identifier=identifier)
         return {"status": "unavailable", "mode": "fulltext", "error": str(error)}
     return {
         "status": "ok",

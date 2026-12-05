@@ -21,27 +21,77 @@ python eval_complit.py --setting all --config default
 
 每个样本用新的消息历史、`HistoryCompression` 实例和任务笔记调用 `stream_turn()`。单轮样本只把问题和输出说明发给模型。多轮样本按数据集顺序提交 `conversation.turns` 的 `utterance`，开头补充累积需求说明，最后一轮附上 JSON 输出格式。答案标签、综述和证据标注仅供本地评分，`cumulative` 的完整问题也留在数据端。逐轮记录包含 Agent 流式显示的文字，评分读取最后一轮提交的最终回答。[官方提示词](https://github.com/dayoon-ko/CompLit/blob/main/complit/prompts.py)
 
-用 `--config` 比较项目配置中的 `retrieval.rewrite`、`retrieval.expand`、`retrieval.hyde`、`rag.enabled`、`context_management.rag_knowledge` 与 `context_management.compression.enabled`。保持学科、数量、种子和数据提交一致即可使用相同样本。RAG 沿用配置中的 SQLite 与 Qdrant 内容。比较配置时可给各次实验提供同一初始知识库快照。在线搜索结果和服务端模型响应会随时间变化。
+用 `--config` 比较项目配置中的 `retrieval.rewrite`、`retrieval.expand`、`retrieval.hyde`、`rag.enabled`、`context_management.rag_knowledge` 与 `context_management.compression.enabled`。对比时保持模型、学科、数量、种子、数据提交和工具预算一致。每轮工具预算随事件保存。RAG 沿用配置中的 SQLite 与 Qdrant 内容。比较配置时可给各次实验提供同一初始知识库快照。在线搜索结果和服务端模型响应会随时间变化。
 
-## 评分和指标
+## 评分和统计范围
 
-- `overall`、`by_setting` 和 `by_domain` 分别报告按样本计权的总体准确率、各子集准确率和各学科准确率。有标准论文的三个子集以规范化后的 arXiv ID 一致为正确。JSON 可以位于说明文字之后或 Markdown 代码块内。
-- Unmet 的准确率沿用官方判分思路。空标题及官方认可的占位词可表示无匹配。给出近似候选且在理由中明确指出违反约束，也可按官方规则得分。本地评分还检查四个 JSON 字段，并将检索失败、模型拒绝和无有效答案计为错误。理由中的官方约束缺失规则是文本启发式。[官方评分实现](https://github.com/dayoon-ko/CompLit/blob/main/complit/scoring.py)
-- `unmet_abstention_accuracy` 要求标题和 ID 都为空、理由明确表示没有符合条件的论文、执行成功。理由通过文本规则识别。明确指出近似候选的缺陷可获得上一项分数，同时在 `unmet_outcomes` 记为 `unsuitable_paper`。该统计也报告无匹配、无法确认的拒答、工具失败、模型拒绝和格式无效等情况。
-- `invalid_answer_rate` 统计缺少合规答案的比例。有标准论文的任务还需要有效的 arXiv ID。`execution_failure_rate` 统计检索或工具故障、模型调用失败、上下文超限及其他执行异常。两项可以同时发生。平均耗时和最近秩 P95 以秒计，包含工具执行和网络退避等待。
-- `retrieval` 包含每个工具进入执行分支的逻辑调用次数、实际发起的检索 HTTP 调用次数、重新执行搜索的次数、重试中发起的 HTTP 调用次数，以及重试耗尽次数。网络统计计入 arXiv 元数据和正文、SerpApi、Qdrant、百炼嵌入及重排的调用，范围是应用层发起的请求。库内部重定向、模型或分词调用、数据集下载另有各自的系统行为，超出这项统计的范围。
-- 召回以工具事件中出现的目标 arXiv ID 或直接 arXiv 链接判断。arXiv 搜索记录重排前的候选，Google 和 RAG 以实际返回的条目为准。按已知 ID 读取论文属于验证。最终命中独立比较答案 ID。两个汇总比率均以有标准答案的样本为分母，Unmet 的逐条参考命中对应数据集中的近似论文。
-- `context` 记录压缩触发、尝试次数、成功应用次数、历史压缩、当前轮压缩及其中被压缩的工具结果数。每次尝试记录压缩前输入 Token 和预算，应用成功时再记录压缩后的输入 Token。沿用项目的分词统计方式，无法取得模型分词结果时使用现有估算。上下文超限恢复率以观测到的超限事件为分母，同一轮连续超限计一次，下一次模型请求正常完成即记为恢复。空分母的比率为 `null`。
+`summary.json` 的 `metrics` 按总体、子集和学科报告指标。每次运行对应一组配置，`metrics.csv` 携带实验 ID、配置、模型、数据提交和种子，可以合并不同运行的行进行对比。比率和平均分带有分子和有效分母 `n`。无适用分母时 JSON 为 `null`，CSV 为 `N/A`。准确率和 Recall@K 等核心指标提供按样本有放回抽样的 95% percentile bootstrap 区间，使用 1,000 次重采样和评测种子。宏平均按子集分层抽样，配对差值按样本对抽样。资源和耗时分布包含有效数量、总量、均值、中位数和最近秩 P95。
+
+| 指标 | 计算方式 |
+| --- | --- |
+| Overall、子集及学科 Accuracy | 正确样本数除以相应范围内已记录的样本数。网络、模型、工具和格式失败均进入分母。计划数、已执行数和待执行数分别保存。 |
+| Macro Accuracy | Standard、Implicit、Cumulative 和 Unmet 四项准确率的算术平均。四项都有结果时才计算。 |
+| Unmet Accuracy | 沿用官方对空标题、占位词以及指出候选违反约束的判分规则。发生检索故障、模型拒绝或格式无效时计为错误。 |
+| Strict Abstention Accuracy | 标题与 ID 均为空且理由明确表示无匹配、执行成功的样本数，除以已记录的 Unmet 样本数。理由采用文本规则判断。 |
+| Invalid Answer Rate | 格式不合规或可回答任务缺少有效 arXiv ID 的样本数，除以已记录样本数。 |
+| Execution Failure Rate | 记录为检索或工具故障、模型调用故障、上下文超限或其他执行异常的样本数，除以已记录样本数。该比例和无效答案比例可有重叠。 |
+
+三个可回答子集以规范化 arXiv ID 是否一致评分。JSON 可位于说明文字之后或 Markdown 代码块内。Unmet 的额外结果类别保存在 `unmet_outcomes`。[官方评分实现](https://github.com/dayoon-ko/CompLit/blob/main/complit/scoring.py)
+
+## 检索与决策指标
+
+| 指标 | 计算方式 |
+| --- | --- |
+| Recall@1/3/5/10、MRR@10、nDCG@10 | 采用第一条逻辑检索返回列表中的目标名次。命中才产生 Recall@K、倒数名次或折损增益。只有一个目标，nDCG 的理想增益为 1。总体首次检索以已记录的可回答样本为分母，首次调用失败或整个样本无检索时记 0。各来源仅统计执行过该来源的可回答样本，各取本来源第一次调用。 |
+| Candidate Recall、Unique Candidates | 累计观察到的原始或返回候选包含目标的样本比例，以及每个可回答任务去重后的可验证论文数。去重使用 arXiv 标识或直链。未知 ID 的结果保留原排名位置，多次独立检索的结果各自保留顺序。 |
+| Target Discovery Calls、Time | 首次在原始或返回候选中发现目标时，累计的逻辑检索次数及自任务开始的秒数。分母是确实召回过目标的任务。 |
+| HyDE Pre/Post 和变化量 | 对实际完成 arXiv HyDE 重排且候选池一致的检索，用同一组候选计算重排前后 Recall@K、MRR@10、nDCG@10。变化量为后减前，目标名次变化用前减后。原始池实际返回 20 条时记录 Recall@20。未启用、无适用搜索、有降级或失败的情形保留可用状态和原始列表。RAG 的 HyDE 向量召回和正文片段重排单独记录。 |
+| Selection Accuracy、Selection Error Rate | 分母为工具结果中的目标论文实际随模型请求提交且请求完成的可回答样本。分子分别为最终答案正确、最终明确选择了错误论文的样本。 |
+| Target Read Rate | 已召回目标的可回答任务中，随后通过显式正文读取或关联正文查询取得目标正文的比例。 |
+| Retrieval Miss Rate | 已记录的可回答样本中，候选始终未包含目标的比例。 |
+| Rerank Drop Rate | 成功重排且原始池含有目标的调用中，目标缺席于最终返回列表的比例。最终列表受工具返回上限影响，原始池重排指标独立计算。 |
+| Unsupported Answer Rate | 分母为带有效 arXiv ID 的推荐结果。分子为结果 ID 既未进入任何实际返回的检索条目，也未经记录的正文读取证实的结果。 |
+
+可回答任务的排序和召回指标对 Unmet 显示 N/A。按已知 ID 查询关联资料属于验证。事件记录基础和改写检索式、扩展词、实际查询、来源、排序和原始候选数。对于数据库只提供有界结果的查询，候选数以实际取回的条目为准。已执行的失败优先依据工具、模型或上下文事件归因。错误论文才进一步判断检索未命中、重排后缺失、已暴露目标却误选、正文不可用等阶段。其他字段标识格式错误、错误拒答、Unmet 错误推荐和未知原因。用于人工检查的完整工具结果和压缩后摘要保存在事件中。证据文字的语义保留仍需人工或独立评估器核验。
+
+## 多轮、压缩和恢复指标
+
+| 指标 | 计算方式 |
+| --- | --- |
+| Final Turn Accuracy、Per-turn Target Hit | 最终轮准确率含任务执行失败。中间轮取 JSON ID 或回复中明确出现的 arXiv ID、直链，按实际到达该轮的任务统计。中间轮指标用于诊断。 |
+| Cross-turn Candidate Recall | 整个 Cumulative 任务中命中过目标候选的比例。 |
+| Repeated Search Rate | 按轮次、来源和规范化查询去重后，此前其他轮执行过的来源和查询组合占比。规范化折叠大小写和空白。同轮重试折为一次。 |
+| Retained Knowledge Count、Retain/Release Count | 记录每轮结束时仍保留的笔记数。成功保留含新增及已有笔记的更新，另外记录新增量。释放只计成功的显式释放。 |
+| Implicit/Cumulative 配对 | 在同一运行内按官方共同 ID 后缀匹配，再核对学科和目标 ID。以已执行的匹配对为分母，报告两个准确率、Cumulative 减 Implicit、正确变错误及错误变正确的样本比例。 |
+| Compression Trigger Rate、各类计数 | 触发率以已记录任务为分母。分别统计压缩尝试、成功应用、历史压缩、当前轮压缩、缩短的工具结果和进一步缩短已有摘要的次数。 |
+| Token、压缩比、占用和保留轮数 | 记录压缩前后输入预算计数。压缩比为后除以前，减少率为 1 减压缩比，占用率为输入预算计数除以已知窗口。保留轮数指前后仍有完整内容的已完成对话轮数。比较前后只使用有对应量的事件。 |
+| Context Overflow Count、Recovery Rate | 预检超限和模型超限分别计入事件次数。同轮连续超限合并成一个恢复过程。恢复率为后续模型请求正常完成的过程数除以超限过程数。 |
+| Post-recovery Task Accuracy、Continuation Recovery Count | 准确率以成功恢复过的任务为分母。流式输出因超限中断后，下一成功请求继续产生可见文字时记一次续答恢复。 |
+| Compression Latency、Token Cost | 耗时从开始压缩到本次压缩结束，包含失败尝试。Token 只采用压缩模型请求由 API 返回的用量，具体覆盖率见资源统计。 |
+
+Cumulative 的准确率可结合以上记录分析压缩和恢复。单凭最终轮准确率无法衡量压缩效果。
+
+## 网络、耗时与资源
+
+| 指标 | 计算方式 |
+| --- | --- |
+| Logical Tool Calls、Search Calls、Paper Read Calls | 逻辑工具调用包含模型发出后被拒绝的调用。`Search Calls` 和 `Paper Read Calls` 分别统计真正进入检索和正文读取分支的调用。 |
+| HTTP Request Count、Search Retry Count | HTTP 计数覆盖应用层实际启动的检索、正文、模型、分词和元数据请求。另存检索 HTTP 请求和重试过程中发起的 HTTP 请求。搜索重试次数记录再执行原逻辑调用的次数。客户端内部重定向及 Hugging Face 数据集下载不计入 Agent HTTP 计数。 |
+| Retry Trigger / Recovery / Exhaustion Rate | 触发率和耗尽率以支持自动重试的 arXiv 和 Google 检索调用为分母。恢复率以出现可重试错误的逻辑检索为分母，最终正常返回即恢复，含空结果。 |
+| Non-retryable Error Count、Retry Waiting Time、Tool Disable Count | 统计重试机制判定不可重试的失败和本地工具校验或存储错误。等待使用实测秒数，调度的等待秒数另存。禁用以耗尽重试后实际禁用工具为准。 |
+| Cross-source Fallback Count、错误分类 | 检索失败后实际发出不同来源的下一次查询计一次切换。空结果、超时、连接错误、HTTP 错误、限流、明确报告的配额不足、参数错误和其他错误分别记录。状态码不足以辨别的配额原因保持未知。 |
+| Input / Output / Total Tokens、Agent / Compression Token Cost | 来自 API 的实际用量按正常 Agent 请求与摘要请求拆分。某字段缺失时，涉及该字段的任务总量为 N/A，并报告实际回传用量的请求数。预算预检使用分词或本地估算，作为独立分布记录，不计入 API Token 消耗。 |
+| Model Calls、各类耗时 | 模型调用计生成 HTTP 请求。端到端耗时含检索、压缩和退避等待，检索耗时含该逻辑调用内部的重试等待。等待和压缩时长也分别报告。 |
 
 ## 结果与续跑
 
 默认输出到项目根目录的 `.complit/`。脚本按实验参数和生效配置划分子目录。若使用自定义路径，可选用 Git 工作树外的目录或 `.complit/` 的子目录。
 
 - `run.json` 保存模型和运行配置、选定样本顺序、抽样种子、实际数据集提交与开始时间。
-- `results.jsonl` 每完成一次样本执行写入并同步一条记录，保存参考答案、预测、可见回答、评分、失败类型、观测和耗时。
-- `summary.json` 在运行结束或收到中断时生成。汇总使用每个样本最近一次保存的结果，报告已写入结果的样本数和总样本数。
+- `results.jsonl` 每完成一次样本执行写入并同步一条记录，保存参考答案、预测、逐轮可见回答、失败阶段、原始事件和逐样本指标。工具结果保留原始证据，日志大小会随正文读取量增长。
+- `summary.json` 和 `metrics.csv` 在运行结束或收到中断时生成，使用每个样本最近一次保存的结果。
 
-用同一条命令加 `--resume` 续跑。脚本重跑未保存或执行失败的样本，后者会追加新的 `attempt`。已完成的错误答案、拒绝和格式无效也属于评测结果。相同配置下要独立重跑，可以指定另一个输出目录。配置、数据筛选和结果记录均保存在本地，已配置的 API Key 会从持久化的响应中遮盖。
+用同一条命令加 `--resume` 续跑。脚本重跑未保存或执行失败的样本，后者会追加新的 `attempt`。已完成的错误答案、拒绝和格式无效也属于评测结果。相同配置下要独立重跑，可以指定另一个输出目录。配置、数据筛选和结果记录均保存在本地，已配置的 API Key 会从持久化的响应和事件中遮盖。新版观测修改了结果协议。旧版报告仍留在原目录，新版实验需要重新采集事件。
 
 ## 与官方评测协议的差异
 

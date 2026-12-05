@@ -7,7 +7,7 @@ from typing import TextIO
 
 from .config import ContextCompressionConfig, ModelConfig
 from .llm import ContextLimitError, JsonObject, ModelError, prompt_token_usage, stream_completion
-from .observability import emit_agent_event
+from .observability import emit_agent_event, observing_agent
 
 
 _SUMMARY_INSTRUCTION = (
@@ -132,13 +132,14 @@ class _ContextSnapshot:
 def _fit_history(
     snapshot: _ContextSnapshot, summary: str, used: int, target: float, protected: int,
     count: Callable[[int, str], int], model: ModelConfig, limit: int | None,
-) -> tuple[int, str, int]:
+) -> tuple[int, str, int, int]:
     starts = snapshot.starts
     cursor = starts[0]
-    best = (cursor, summary, used)
+    best = (cursor, summary, used, 0)
     next_boundary = 1
     protected = min(protected, len(starts) - next_boundary)
     working_used = used
+    refinements = 0
     while True:
         previous_boundary = next_boundary
         boundary_limit = len(starts) - protected
@@ -163,8 +164,9 @@ def _fit_history(
                 cursor, summary, working_used = end, updated, candidate_used
             elif candidate_used < working_used:
                 summary, working_used = updated, candidate_used
+                refinements += 1
             if candidate_used < best[2]:
-                best = (end, updated, candidate_used)
+                best = (end, updated, candidate_used, refinements)
                 if candidate_used < target:
                     return best
         if next_boundary == previous_boundary and next_boundary < boundary_limit:
@@ -259,29 +261,28 @@ class HistoryCompression:
             return request
         del request
         if overflow is None:
-            emit_agent_event("context_overflow")
-        emit_agent_event("compression_started", tokens_before=used, limit=limit)
-        if not context.history or context.history[-1]["role"] != "user":
-            raise overflow or ContextLimitError("当前请求没有可压缩的会话轮次。")
+            emit_agent_event("context_overflow", phase="preflight")
+        emit_agent_event(
+            "compression_started", tokens_before=used, limit=limit,
+            phase="continuation" if context.continuation else "request",
+        )
 
         try:
+            if not context.history or context.history[-1]["role"] != "user":
+                raise overflow or ContextLimitError("当前请求没有可压缩的会话轮次。")
             with TemporaryFile(mode="w+", encoding="utf-8") as file:
                 snapshot = _ContextSnapshot(file, context, self._summary)
-                tokens_after, history_reduced, current_reduced, compressed_results = self._compact(
-                    context, snapshot, model, limit, used, overflow,
-                )
+                self._compact(context, snapshot, model, limit, used, overflow)
         except OSError as error:
             raise ModelError("无法在本地卸载上下文。") from error
-        emit_agent_event(
-            "compression_applied", tokens_after=tokens_after, history_reduced=history_reduced,
-            current_reduced=current_reduced, tool_results_compressed=compressed_results,
-        )
+        finally:
+            emit_agent_event("compression_finished")
         return context.assemble(self.project(context.history))
 
     def _compact(
         self, context: TurnContext, snapshot: _ContextSnapshot, model: ModelConfig,
         limit: int | None, used: int, overflow: ContextLimitError | None,
-    ) -> tuple[int, bool, bool, int]:
+    ) -> None:
         succeeded = False
         try:
             context.history.clear()
@@ -302,7 +303,7 @@ class HistoryCompression:
                 return prompt_token_usage(active.assemble(_with_summary(history, summary)), active.tools, model)[0]
 
             target = (limit or used) * self._options.target_ratio
-            cursor, summary, size = _fit_history(
+            cursor, summary, size, refinements = _fit_history(
                 snapshot, self._summary, used, target, self._options.protected_turns, count_history, model, limit,
             )
             history_size = size
@@ -320,7 +321,20 @@ class HistoryCompression:
             context.continuation = active.continuation
             self._summary = summary
             succeeded = True
-            return size, history_size < used, size < history_size, compressed_results
+            if observing_agent():
+                completed_turns = len(snapshot.starts) - 1
+                kept_turns = sum(index >= cursor for index in snapshot.starts[:-1])
+                emit_agent_event(
+                    "compression_applied", tokens_after=size, history_reduced=history_size < used,
+                    current_reduced=size < history_size, tool_results_compressed=compressed_results,
+                    summary_refinements=refinements, protected_turns_before=completed_turns,
+                    protected_turns_after=kept_turns, history_summary=summary,
+                    current_tool_results=[
+                        {"id": row["tool_call_id"], "content": row["content"]}
+                        for row in active.turn if row["role"] == "tool"
+                    ] if size < history_size else [],
+                    retained_notes=list(active.notes.values()), continuation=active.continuation,
+                )
         finally:
             if not succeeded:
                 original = snapshot.active()

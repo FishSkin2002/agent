@@ -1,0 +1,94 @@
+{
+  "experiment": {
+    "config": {
+      "arxiv_enabled": true,
+      "arxiv_fulltext_enabled": true,
+      "context_management": {
+        "compression": {
+          "enabled": true,
+          "protected_turns": 3,
+          "target_ratio": 0.65
+        },
+        "rag_knowledge": true
+      },
+      "current_time_enabled": true,
+      "google_search_enabled": false,
+      "model": {
+        "context_window": null,
+        "local_url": "http://127.0.0.1:8000/v1",
+        "name": "deepseek-flash"
+      },
+      "rag": {
+        "db_path": "D:\\Users\\yunli\\Documents\\Projects\\agent\\.rag\\knowledge.sqlite3",
+        "enabled": true,
+        "general": true,
+        "general_recheck_hours": 2160,
+        "news_recheck_hours": 6,
+        "paper_fulltext": true,
+        "paper_metadata": true,
+        "paper_recheck_hours": 24,
+        "qdrant_collection": "paper_fulltext",
+        "qdrant_url": "http://127.0.0.1:6333"
+      },
+      "retrieval": {
+        "expand": true,
+        "foreground_wait_seconds": 20,
+        "hyde": true,
+        "rewrite": true
+      }
+    },
+    "config_name": "default",
+    "dashscope_base_url": null,
+    "dataset": "dayoon/CompLit",
+    "domain": null,
+    "limit": 10,
+    "protocol_version": 7,
+    "requested_revision": "main",
+    "seed": 0,
+    "setting": "all"
+  },
+  "dataset_revision": "7561ad63854fd21575fe785d9c078101567a1a05",
+  "started_at": "2026-12-05T08:37:43+00:00",
+  "sample_ids": [
+    "standard-0177",
+    "standard-0197",
+    "standard-0191",
+    "standard-0347",
+    "standard-0289",
+    "standard-0169",
+    "standard-0027",
+    "standard-0276",
+    "standard-0104",
+    "standard-0139",
+    "implicit-0207",
+    "implicit-0059",
+    "implicit-0069",
+    "implicit-0167",
+    "implicit-0094",
+    "implicit-0095",
+    "implicit-0105",
+    "implicit-0183",
+    "implicit-0089",
+    "implicit-0152",
+    "cumulative-0207",
+    "cumulative-0059",
+    "cumulative-0069",
+    "cumulative-0167",
+    "cumulative-0094",
+    "cumulative-0095",
+    "cumulative-0105",
+    "cumulative-0183",
+    "cumulative-0089",
+    "cumulative-0152",
+    "unmet-0100",
+    "unmet-0055",
+    "unmet-0004",
+    "unmet-0035",
+    "unmet-0212",
+    "unmet-0104",
+    "unmet-0284",
+    "unmet-0277",
+    "unmet-0058",
+    "unmet-0089"
+  ]
+}
